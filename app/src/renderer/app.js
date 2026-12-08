@@ -16,6 +16,9 @@
   let loadedRepos = [];
   let selectedRepo = null;
   let authorMapRows = [];
+  let lastPackagesSummary = null;
+  let nasModalMode = 'folder';
+  let prevNasRunning = false;
 
   // ---------------------------------------------------------------------------
   // Utilities
@@ -174,8 +177,17 @@
     $('chkVSync').checked = Boolean(cfg.DefaultVSync);
     $('chkGenLauncher').checked = cfg.GenerateLauncherOnPackage !== false;
 
+    $('chkAutoUploadNas').checked = Boolean(cfg.AutoUploadPackageToNas);
+    $('txtNasTargetPath').value = cfg.NasUploadTargetPath || '';
+    $('selNasUploadMode').value = cfg.NasUploadMode === 'zip' ? 'zip' : 'folder';
+    $('numNasRetainCount').value = Number(cfg.NasUploadRetainCount) || 0;
+    $('txtNasUsername').value = cfg.NasUploadUsername || '';
+    $('txtNasPassword').value = cfg.NasUploadPassword || '';
+    updateNasUIState();
+
     const retainTag = cfg.EnablePackageRetention ? `보관 ${cfg.MaxRetainedPackages}개` : '무제한 보관';
-    $('dashProfilePill').textContent = `${cfg.ClientConfig || 'Development'} · ${cfg.DefaultQualityPreset || 'Epic'} · ${cfg.DefaultResolution || '1920x1080'} · ${retainTag}`;
+    const nasTag = cfg.AutoUploadPackageToNas ? ' · NAS 자동업로드' : '';
+    $('dashProfilePill').textContent = `${cfg.ClientConfig || 'Development'} · ${cfg.DefaultQualityPreset || 'Epic'} · ${cfg.DefaultResolution || '1920x1080'} · ${retainTag}${nasTag}`;
 
     // Perforce Tab
     document.querySelectorAll('#vcsModeSegmented button').forEach((b) => {
@@ -235,6 +247,24 @@
     });
   }
 
+  function updateNasUIState() {
+    const isUploading = Boolean(appState?.nasUpload?.running);
+    const enabled = $('chkAutoUploadNas').checked;
+    const modeLabel = $('selNasUploadMode').value === 'zip' ? 'ZIP 압축' : '폴더 복사';
+    const badge = $('nasStatusBadge');
+    if (!badge) return;
+    if (isUploading) {
+      badge.textContent = '업로드 진행 중...';
+      badge.className = 'badge badge-blue';
+    } else if (enabled) {
+      badge.textContent = `자동 업로드 ON · ${modeLabel}`;
+      badge.className = 'badge badge-green';
+    } else {
+      badge.textContent = '사용안함 (선택)';
+      badge.className = 'badge badge-slate';
+    }
+  }
+
   function collectConfigFromUI() {
     const activeCfgCard = document.querySelector('#clientConfigCards .option-card.active');
     const activeVcsBtn = document.querySelector('#vcsModeSegmented button.active');
@@ -249,6 +279,13 @@
       DefaultFrameRateLimit: Number($('selFpsLimit').value) || 0,
       DefaultVSync: $('chkVSync').checked,
       GenerateLauncherOnPackage: $('chkGenLauncher').checked,
+
+      AutoUploadPackageToNas: $('chkAutoUploadNas').checked,
+      NasUploadTargetPath: $('txtNasTargetPath').value.trim(),
+      NasUploadMode: $('selNasUploadMode').value === 'zip' ? 'zip' : 'folder',
+      NasUploadRetainCount: Math.max(0, Math.min(200, Number($('numNasRetainCount').value) || 0)),
+      NasUploadUsername: $('txtNasUsername').value.trim(),
+      NasUploadPassword: $('txtNasPassword').value,
 
       P4Port: $('txtP4Port').value.trim(),
       P4User: $('txtP4User').value.trim(),
@@ -392,6 +429,79 @@
     if (workflow && workflow.summary) {
       $('wfStatusLine').textContent = `워크플로우 상태: ${workflow.summary}`;
     }
+
+    renderNasState();
+  }
+
+  function renderNasState() {
+    const nas = appState?.nasUpload;
+    if (!nas) return;
+
+    const isUploading = Boolean(nas.running);
+    if (prevNasRunning && !isUploading) {
+      if (nas.status === 'success') {
+        toast(`✔ NAS 업로드 완료: ${nas.destPath || nas.targetPath}`, 'success');
+      } else if (nas.status === 'failed') {
+        toast(`NAS 업로드 실패: ${nas.message || '콘솔 로그를 확인하세요.'}`, 'error');
+      }
+    }
+    prevNasRunning = isUploading;
+
+    updateNasUIState();
+
+    if (!remoteMode) {
+      if ($('btnNasOpenUploadModal')) $('btnNasOpenUploadModal').disabled = isUploading;
+      if ($('btnDashNasUpload')) $('btnDashNasUpload').disabled = isUploading;
+      if ($('btnNasModalStart')) $('btnNasModalStart').disabled = isUploading;
+      document.querySelectorAll('.pkg-nas-btn').forEach((b) => {
+        b.disabled = isUploading;
+      });
+    }
+
+    const box = $('nasLiveStatusBox');
+    if (!box) return;
+    if (nas.status === 'idle') {
+      box.style.display = 'none';
+      return;
+    }
+
+    box.style.display = 'flex';
+    box.className = `nas-status-bar ${nas.status === 'running' ? 'running' : nas.status === 'success' ? 'ok' : nas.status === 'failed' ? 'error' : ''}`;
+
+    const badge = $('nasLiveStatusBadge');
+    badge.textContent =
+      nas.status === 'running'
+        ? '업로드 중'
+        : nas.status === 'success'
+          ? `완료 (${nas.duration || '-'})`
+          : '실패';
+    badge.className =
+      nas.status === 'running'
+        ? 'badge badge-blue'
+        : nas.status === 'success'
+          ? 'badge badge-green'
+          : 'badge badge-rose';
+
+    $('nasLiveStatusTitle').textContent =
+      nas.status === 'running'
+        ? `${nas.packageName || '패키지'} 업로드 진행 중... (${nas.mode === 'zip' ? 'ZIP' : '폴더 복사'})`
+        : nas.status === 'success'
+          ? `${nas.packageName || '패키지'} NAS 업로드 완료`
+          : `${nas.packageName || '패키지'} NAS 업로드 실패`;
+    $('nasLiveStatusSub').textContent =
+      nas.status === 'success'
+        ? `저장 경로: ${nas.destPath || nas.targetPath}`
+        : `${nas.message || ''} (${nas.targetPath || ''})`;
+
+    if ($('btnNasStopUpload')) {
+      $('btnNasStopUpload').style.display = isUploading && !remoteMode ? 'inline-flex' : 'none';
+    }
+    const openBtn = $('btnNasOpenUploadedDir');
+    if (openBtn) {
+      const openDir = nas.mode === 'zip' ? nas.targetPath : nas.destPath || nas.targetPath;
+      openBtn.style.display = nas.status === 'success' && openDir && !remoteMode ? 'inline-flex' : 'none';
+      openBtn.dataset.path = openDir || '';
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -448,6 +558,7 @@
   // ---------------------------------------------------------------------------
   function renderPackagesSummary(summary) {
     if (!summary) return;
+    lastPackagesSummary = summary;
     const maxStr = summary.retentionEnabled ? `${summary.maxRetained}개` : '∞';
     $('kpiPkgVal').textContent = `${summary.count} / ${maxStr}`;
     $('navPkgBadge').textContent = summary.retentionEnabled ? `${summary.count}/${summary.maxRetained}` : `${summary.count}`;
@@ -489,7 +600,8 @@
           ${
             remoteMode
               ? '<span style="color:var(--text-muted); font-size:11.5px;">공유폴더 이용</span>'
-              : `<button class="btn btn-sm pkg-open-btn" data-path="${escapeHtml(item.fullPath)}">열기</button>
+              : `<button class="btn btn-sm btn-primary pkg-nas-btn" data-path="${escapeHtml(item.fullPath)}" data-name="${escapeHtml(item.name)}" ${appState?.nasUpload?.running ? 'disabled' : ''}>☁ NAS 업로드</button>
+                 <button class="btn btn-sm pkg-open-btn" data-path="${escapeHtml(item.fullPath)}">열기</button>
                  <button class="btn btn-sm btn-danger pkg-del-btn" data-name="${escapeHtml(item.name)}">삭제</button>`
           }
         </td>
@@ -497,6 +609,9 @@
       )
       .join('');
 
+    tbody.querySelectorAll('.pkg-nas-btn').forEach((b) => {
+      b.addEventListener('click', () => openNasUploadModal(b.dataset.path, b.dataset.name));
+    });
     tbody.querySelectorAll('.pkg-open-btn').forEach((b) => {
       b.addEventListener('click', () => api.invoke('system:openFolder', b.dataset.path));
     });
@@ -796,6 +911,189 @@
     const res = await safeCall(() => api.invoke('build:makeLauncherManual'));
     if (res && !res.canceled) {
       toast(res.ok ? '게임 옵션 런처(_Launcher.exe) 생성 완료!' : res.message || '런처 생성 실패', res.ok ? 'success' : 'error');
+    }
+  });
+
+  // NAS Upload Settings & Path-Picker Modal
+  function setNasModalMode(mode) {
+    nasModalMode = mode === 'zip' ? 'zip' : 'folder';
+    document.querySelectorAll('#segNasModalMode button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === nasModalMode);
+    });
+    updateNasModalPreview();
+  }
+
+  function updateNasModalPreview() {
+    const src = ($('txtNasModalSrcDir')?.value || '').trim().replace(/[\\\/]+$/, '');
+    const dest = ($('txtNasModalDestDir')?.value || '').trim().replace(/[\\\/]+$/, '');
+    const leaf = src ? src.split(/[\\\/]/).pop() : '<패키지폴더>';
+    const previewEl = $('lblNasModalPreview');
+    if (!previewEl) return;
+    if (!dest) {
+      previewEl.textContent = '대상 NAS 경로를 지정하면 최종 업로드 경로가 여기에 표시됩니다.';
+      return;
+    }
+    const finalName = nasModalMode === 'zip' ? `${leaf}.zip` : leaf;
+    previewEl.textContent = `최종 업로드 경로: ${dest}\\${finalName}`;
+  }
+
+  async function openNasUploadModal(presetSrcPath = '', _presetName = '') {
+    if (remoteMode) return;
+    if (!lastPackagesSummary) {
+      await refreshPackages();
+    }
+
+    const items = lastPackagesSummary?.items || [];
+    const sel = $('selNasModalPkg');
+    sel.innerHTML = '';
+
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.fullPath;
+      opt.textContent = `#${item.rank} ${item.name} (${formatBytes(item.sizeBytes)})`;
+      sel.appendChild(opt);
+    }
+    const customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = '직접 폴더 선택...';
+    sel.appendChild(customOpt);
+
+    const targetSrc = presetSrcPath || (items[0] ? items[0].fullPath : '');
+    const matched = items.find((x) => x.fullPath.toLowerCase() === targetSrc.toLowerCase());
+    if (matched) {
+      sel.value = matched.fullPath;
+      $('txtNasModalSrcDir').value = matched.fullPath;
+    } else {
+      sel.value = '__custom__';
+      $('txtNasModalSrcDir').value = targetSrc;
+    }
+
+    const defaultNasPath = $('txtNasTargetPath')?.value.trim() || cfg.NasUploadTargetPath || '';
+    $('txtNasModalDestDir').value = defaultNasPath;
+    $('chkNasModalSaveDefault').checked = !defaultNasPath;
+
+    const defaultMode = $('selNasUploadMode')?.value || cfg.NasUploadMode || 'folder';
+    setNasModalMode(defaultMode);
+    if ($('btnNasModalStart')) {
+      $('btnNasModalStart').disabled = Boolean(appState?.nasUpload?.running);
+    }
+    openModal('modalNasUpload');
+  }
+
+  $('chkAutoUploadNas')?.addEventListener('change', () => {
+    updateNasUIState();
+    saveCurrentConfig(false);
+  });
+  $('selNasUploadMode')?.addEventListener('change', () => {
+    updateNasUIState();
+    saveCurrentConfig(false);
+  });
+  $('numNasRetainCount')?.addEventListener('change', () => {
+    const clamped = Math.max(0, Math.min(200, Number($('numNasRetainCount').value) || 0));
+    $('numNasRetainCount').value = clamped;
+    saveCurrentConfig(false);
+  });
+  $('btnNasOpenTargetDir')?.addEventListener('click', () => {
+    const p = $('txtNasTargetPath').value.trim();
+    if (!p) return toast('먼저 NAS 대상 경로를 입력해 주세요.', 'error');
+    api.invoke('system:openFolder', p);
+  });
+  $('btnNasTestConn')?.addEventListener('click', () =>
+    withBusyButton('btnNasTestConn', '테스트 중...', async () => {
+      await saveCurrentConfig(false);
+      const r = await safeCall(() => api.invoke('nas:test'));
+      if (r) toast(r.message, r.ok ? 'success' : 'error');
+    })
+  );
+  $('btnNasOpenUploadModal')?.addEventListener('click', () => openNasUploadModal());
+  $('btnDashNasUpload')?.addEventListener('click', () => openNasUploadModal());
+  $('btnNasStopUpload')?.addEventListener('click', async () => {
+    await safeCall(() => api.invoke('nas:stop'), 'NAS 업로드 중단 요청을 보냈습니다.');
+  });
+  $('btnNasOpenUploadedDir')?.addEventListener('click', () => {
+    const p = $('btnNasOpenUploadedDir').dataset.path || '';
+    if (p) api.invoke('system:openFolder', p);
+  });
+
+  $('selNasModalPkg')?.addEventListener('change', () => {
+    const v = $('selNasModalPkg').value;
+    if (v && v !== '__custom__') {
+      $('txtNasModalSrcDir').value = v;
+    }
+    updateNasModalPreview();
+  });
+  $('txtNasModalSrcDir')?.addEventListener('input', () => {
+    const v = $('txtNasModalSrcDir').value.trim().toLowerCase();
+    const sel = $('selNasModalPkg');
+    const matchOpt = Array.from(sel.options).find((o) => o.value !== '__custom__' && o.value.toLowerCase() === v);
+    sel.value = matchOpt ? matchOpt.value : '__custom__';
+    updateNasModalPreview();
+  });
+  $('txtNasModalDestDir')?.addEventListener('input', updateNasModalPreview);
+  document.querySelectorAll('#segNasModalMode button').forEach((btn) => {
+    btn.addEventListener('click', () => setNasModalMode(btn.dataset.mode));
+  });
+  $('btnNasModalPickSrc')?.addEventListener('click', async () => {
+    const def = $('txtNasModalSrcDir').value.trim() || `${cfg.ArchiveRoot || 'C:\\BuildArchive'}\\Packages`;
+    const picked = await api.invoke('system:pickFolder', { defaultPath: def, title: '업로드할 패키징 폴더 선택' });
+    if (picked) {
+      $('txtNasModalSrcDir').value = picked;
+      $('txtNasModalSrcDir').dispatchEvent(new Event('input'));
+    }
+  });
+  $('btnNasModalPickDest')?.addEventListener('click', async () => {
+    const def = $('txtNasModalDestDir').value.trim() || cfg.NasUploadTargetPath || '';
+    const picked = await api.invoke('system:pickFolder', { defaultPath: def, title: 'NAS 업로드 대상 폴더 선택' });
+    if (picked) {
+      $('txtNasModalDestDir').value = picked;
+      updateNasModalPreview();
+    }
+  });
+  $('btnNasModalTest')?.addEventListener('click', () =>
+    withBusyButton('btnNasModalTest', '테스트 중...', async () => {
+      const dest = $('txtNasModalDestDir').value.trim();
+      if (!dest) return toast('먼저 NAS 대상 경로를 지정해 주세요.', 'error');
+      const r = await safeCall(() =>
+        api.invoke('nas:test', {
+          targetPath: dest,
+          username: $('txtNasUsername')?.value.trim() || '',
+          password: $('txtNasPassword')?.value || '',
+        })
+      );
+      if (r) toast(r.message, r.ok ? 'success' : 'error');
+    })
+  );
+  $('btnNasModalStart')?.addEventListener('click', async () => {
+    const packageDir = $('txtNasModalSrcDir').value.trim();
+    const targetPath = $('txtNasModalDestDir').value.trim();
+    if (!packageDir) return toast('업로드할 패키징 폴더를 선택해 주세요.', 'error');
+    if (!targetPath) return toast('NAS 업로드 대상 경로를 지정해 주세요.', 'error');
+
+    if ($('chkNasModalSaveDefault')?.checked) {
+      const saved = await safeCall(() =>
+        api.invoke('config:save', {
+          NasUploadTargetPath: targetPath,
+          NasUploadMode: nasModalMode,
+        })
+      );
+      if (saved) {
+        cfg = saved;
+        hydrateConfigToUI();
+      }
+    }
+
+    const res = await safeCall(() =>
+      api.invoke('nas:upload', {
+        packageDir,
+        targetPath,
+        uploadMode: nasModalMode,
+        username: $('txtNasUsername')?.value.trim() || '',
+        password: $('txtNasPassword')?.value || '',
+      })
+    );
+    if (res && res.started) {
+      closeModal('modalNasUpload');
+      toast('NAS 업로드를 시작했습니다. 대시보드 콘솔에서 진행 상황을 확인할 수 있습니다.', 'info');
     }
   });
 

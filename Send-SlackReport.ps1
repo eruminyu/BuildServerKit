@@ -8,7 +8,9 @@
     [string]$CommitMsg,
     [string]$Duration,
     [string]$LogArchiveDir,
-    [string]$UATLogFile
+    [string]$UATLogFile,
+    [string]$NasUploadPath = "",
+    [string]$NasUploadStatus = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -65,7 +67,13 @@ $SharedLogPath = $LogArchiveDir -replace '^[A-Za-z]:\\BuildArchive', "\\$Tailsca
 # 1. 성공 시 알림 전송
 # ==============================================================================
 if ($ExitCode -eq 0) {
-    $SuccessText = "*[$ProjectName 빌드 성공]* ($ModeLabel 완료)`n- *브랜치/버전:* ``$BranchName`` (``$RefLabel``) by *$CommitAuthor*`n- *변경 내용:* $CommitMsg`n- *소요 시간:* $Duration`n- *로그/결과물 공유폴더:* ``$SharedLogPath``"
+    $NasNote = ""
+    if (-not [string]::IsNullOrWhiteSpace($NasUploadPath)) {
+        $NasNote = "`n- *NAS 업로드 경로:* ``$NasUploadPath``"
+    } elseif ($NasUploadStatus -like "실패*") {
+        $NasNote = "`n- *NAS 업로드:* ⚠️ $NasUploadStatus (로컬 패키지 정상 보관)"
+    }
+    $SuccessText = "*[$ProjectName 빌드 성공]* ($ModeLabel 완료)`n- *브랜치/버전:* ``$BranchName`` (``$RefLabel``) by *$CommitAuthor*`n- *변경 내용:* $CommitMsg`n- *소요 시간:* $Duration`n- *로그/결과물 공유폴더:* ``$SharedLogPath``$NasNote"
     $Body = @{ channel = $SlackChannelId; text = $SuccessText } | ConvertTo-Json -Compress
     Invoke-RestMethod -Uri "https://slack.com/api/chat.postMessage" -Method Post `
         -Headers @{ Authorization = "Bearer $SlackBotToken"; "Content-Type" = "application/json; charset=utf-8" } `

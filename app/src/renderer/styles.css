@@ -1657,3 +1657,53 @@ body.remote-mode .local-only-wrap {
   background: rgba(139, 92, 246, 0.22);
   color: #d8b4fe;
 }
+
+/* ==================== NAS UPLOAD STATUS & MODAL PREVIEW ==================== */
+.nas-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.55);
+}
+.nas-status-bar.running {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.1);
+}
+.nas-status-bar.ok {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.08);
+}
+.nas-status-bar.error {
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.1);
+}
+.nas-status-bar-main {
+  flex: 1;
+  min-width: 240px;
+}
+.nas-status-bar-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.nas-status-bar-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  word-break: break-all;
+}
+.nas-preview-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  background: rgba(59, 130, 246, 0.08);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #bfdbfe;
+  word-break: break-all;
+}

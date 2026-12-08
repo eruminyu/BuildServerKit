@@ -214,9 +214,16 @@ function registerIpcHandlers() {
 
   ipcMain.handle('system:network', () => detectNetworkIPs());
   ipcMain.handle('system:initDirs', () => initBuildDirectories(configStore));
-  ipcMain.handle('system:pickFolder', async (_e, defaultPath) => {
+  ipcMain.handle('system:pickFolder', async (_e, arg) => {
+    const opts = typeof arg === 'string' ? { defaultPath: arg } : arg || {};
+    const defPath = opts.defaultPath ? String(opts.defaultPath).trim() : '';
+    let validDefault;
+    try {
+      if (defPath && fs.existsSync(defPath)) validDefault = defPath;
+    } catch {}
     const res = await dialog.showOpenDialog(mainWindow, {
-      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : undefined,
+      title: opts.title || '폴더 선택',
+      defaultPath: validDefault,
       properties: ['openDirectory'],
     });
     return res.canceled ? null : res.filePaths[0];
@@ -283,6 +290,15 @@ function registerIpcHandlers() {
     }
     return await buildService.generateLauncher(dir);
   });
+  ipcMain.handle('nas:test', (_e, payload) => buildService.testNasConnection(payload || {}));
+  ipcMain.handle('nas:upload', (_e, payload) => {
+    buildService.validateNasUploadRequest(payload || {});
+    buildService.uploadPackageToNas(payload || {}).catch((err) => {
+      stateHub.appendLog(`[NAS 업로드 오류] ${err.message}`, 'error');
+    });
+    return { ok: true, started: true };
+  });
+  ipcMain.handle('nas:stop', () => buildService.stopNasUpload());
   ipcMain.handle('notify:testSlack', () => buildService.testSlackConnection());
   ipcMain.handle('notify:testDiscord', () => buildService.testDiscordWebhook());
   ipcMain.handle('notify:sendManual', async () => {

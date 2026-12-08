@@ -14,7 +14,9 @@ param(
     [string]$LogArchiveDir = "",
     [string]$UATLogFile = "",
     [string]$WebhookUrl = "",
-    [switch]$TestMode
+    [switch]$TestMode,
+    [string]$NasUploadPath = "",
+    [string]$NasUploadStatus = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -127,18 +129,25 @@ $ShortMsg      = if ($CommitMsg.Length -gt 240) { $CommitMsg.Substring(0, 237) +
 
 # 1. 성공 알림
 if ($ExitCode -eq 0) {
+    $SuccessFields = @(
+        @{ name = "브랜치 / 버전"; value = "``$BranchName`` · ``$RefLabel``"; inline = $true }
+        @{ name = "작성자";        value = "$CommitAuthor"; inline = $true }
+        @{ name = "소요 시간";     value = "$Duration"; inline = $true }
+        @{ name = "변경 내용";     value = "$ShortMsg"; inline = $false }
+        @{ name = "공유 폴더";     value = "``$SharedLogPath``"; inline = $false }
+    )
+    if (-not [string]::IsNullOrWhiteSpace($NasUploadPath)) {
+        $SuccessFields += @{ name = "NAS 업로드 경로"; value = "``$NasUploadPath``"; inline = $false }
+    } elseif ($NasUploadStatus -like "실패*") {
+        $SuccessFields += @{ name = "NAS 업로드"; value = "⚠️ $NasUploadStatus (로컬 패키지 정상 보관)"; inline = $false }
+    }
+
     $Payload = @{
         username = "BuildServerKit"
         embeds   = @(@{
             title     = "✅ [$ProjectName] 빌드 성공 ($ModeLabel)"
             color     = 2278750
-            fields    = @(
-                @{ name = "브랜치 / 버전"; value = "``$BranchName`` · ``$RefLabel``"; inline = $true }
-                @{ name = "작성자";        value = "$CommitAuthor"; inline = $true }
-                @{ name = "소요 시간";     value = "$Duration"; inline = $true }
-                @{ name = "변경 내용";     value = "$ShortMsg"; inline = $false }
-                @{ name = "공유 폴더";     value = "``$SharedLogPath``"; inline = $false }
-            )
+            fields    = $SuccessFields
             timestamp = (Get-Date).ToUniversalTime().ToString("o")
         })
     } | ConvertTo-Json -Depth 6 -Compress

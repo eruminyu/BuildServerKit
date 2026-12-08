@@ -33,10 +33,16 @@ class BuildService {
     this.activeProc = null;
     this.building = false;
     this.durationTimer = null;
+    this.activeNasProc = null;
+    this.nasUploading = false;
   }
 
   isBuilding() {
     return this.building;
+  }
+
+  isNasUploading() {
+    return this.nasUploading;
   }
 
   findUProject(projectDir) {
@@ -277,6 +283,9 @@ class BuildService {
       }
     } catch {}
 
+    let nasUploadPath = '';
+    let nasUploadStatus = '';
+
     if (exitCode === 0) {
       this.stateHub.appendLog(`✔ === 빌드/패키징 성공! (소요 시간: ${durationStr}) ===`, 'success');
 
@@ -287,6 +296,36 @@ class BuildService {
             this.stateHub.appendLog('✔ [게임 옵션 런처 동봉 완료] 패키징 폴더에 _Launcher.exe 생성됨', 'success');
           } else {
             this.stateHub.appendLog(`[런처 생성 경고] ${lnchRes.message}`, 'warn');
+          }
+        }
+
+        if (cfg.AutoUploadPackageToNas) {
+          if (!cfg.NasUploadTargetPath || !cfg.NasUploadTargetPath.trim()) {
+            this.stateHub.appendLog('[NAS 자동 업로드 건너뜀] NAS 업로드 대상 경로가 설정되지 않았습니다.', 'warn');
+          } else {
+            try {
+              const nasRes = await this.uploadPackageToNas({
+                packageDir: pkgOutDir,
+                targetPath: cfg.NasUploadTargetPath,
+                uploadMode: cfg.NasUploadMode || 'folder',
+              });
+              if (nasRes.ok) {
+                nasUploadPath = nasRes.destPath;
+                nasUploadStatus = '성공';
+                try {
+                  fs.appendFileSync(path.join(logArchiveDir, 'Build_Info.txt'), `NAS Upload    : ${nasUploadPath}\r\n`, 'utf8');
+                } catch {}
+              } else {
+                nasUploadStatus = `실패 (ExitCode=${nasRes.code})`;
+                this.stateHub.appendLog(`[NAS 자동 업로드 경고] ${nasUploadStatus} — 로컬 패키지는 정상 보관됩니다.`, 'warn');
+                try {
+                  fs.appendFileSync(path.join(logArchiveDir, 'Build_Info.txt'), `NAS Upload    : FAILED (ExitCode=${nasRes.code})\r\n`, 'utf8');
+                } catch {}
+              }
+            } catch (err) {
+              nasUploadStatus = `실패 (${err.message})`;
+              this.stateHub.appendLog(`[NAS 자동 업로드 경고] ${err.message} — 로컬 패키지는 정상 보관됩니다.`, 'warn');
+            }
           }
         }
 
@@ -327,9 +366,213 @@ class BuildService {
       duration: durationStr,
       logArchiveDir,
       uatLogFile,
+      nasUploadPath,
+      nasUploadStatus,
     });
 
-    return { ok: exitCode === 0, exitCode, duration: durationStr, buildId, logArchiveDir, pkgOutDir };
+    return { ok: exitCode === 0, exitCode, duration: durationStr, buildId, logArchiveDir, pkgOutDir, nasUploadPath, nasUploadStatus };
+  }
+
+  validateNasUploadRequest(options = {}) {
+    if (this.nasUploading) {
+      throw new Error('이미 다른 NAS 업로드가 진행 중입니다.');
+    }
+    const cfg = this.configStore.get();
+    const scriptPath = this.configStore.resolveScriptPath('Upload-PackageToNas.ps1');
+    if (!fs.existsSync(scriptPath)) {
+      throw new Error(`Upload-PackageToNas.ps1 스크립트를 찾을 수 없습니다: ${scriptPath}`);
+    }
+
+    let sourceDir = String(options.packageDir || '').trim();
+    if (!sourceDir) {
+      const pkgsRoot = path.join(cfg.ArchiveRoot || 'C:\\BuildArchive', 'Packages');
+      if (fs.existsSync(pkgsRoot)) {
+        const newest = fs
+          .readdirSync(pkgsRoot, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => {
+            const fullPath = path.join(pkgsRoot, d.name);
+            const st = fs.statSync(fullPath);
+            return { name: d.name, fullPath, createdMs: st.birthtimeMs || st.mtimeMs };
+          })
+          .sort((a, b) => b.createdMs - a.createdMs || b.name.localeCompare(a.name))[0];
+        if (newest) sourceDir = newest.fullPath;
+      }
+    }
+    if (!sourceDir || !fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) {
+      throw new Error(`업로드할 패키징 폴더를 찾을 수 없습니다: ${sourceDir || '패키지 없음'}`);
+    }
+
+    const targetPath = String(options.targetPath !== undefined ? options.targetPath : cfg.NasUploadTargetPath || '').trim();
+    if (!targetPath) {
+      throw new Error('NAS 업로드 대상 경로를 지정해 주세요.');
+    }
+
+    const srcResolved = path.resolve(sourceDir).replace(/[\\\/]+$/, '').toLowerCase();
+    const dstResolved = path.resolve(targetPath).replace(/[\\\/]+$/, '').toLowerCase();
+    if (dstResolved === srcResolved || dstResolved.startsWith(srcResolved + path.sep)) {
+      throw new Error('대상 NAS 경로가 원본 패키징 폴더와 같거나 그 하위 폴더일 수 없습니다.');
+    }
+
+    const uploadMode = (options.uploadMode || cfg.NasUploadMode) === 'zip' ? 'zip' : 'folder';
+    const username = String(options.username !== undefined ? options.username : cfg.NasUploadUsername || '').trim();
+    const password = String(options.password !== undefined ? options.password : cfg.NasUploadPassword || '');
+    const retainRaw = options.retainCount !== undefined ? Number(options.retainCount) : Number(cfg.NasUploadRetainCount || 0);
+    const retainCount = Number.isFinite(retainRaw) && retainRaw >= 1 ? Math.min(200, Math.round(retainRaw)) : 0;
+    const packageName = String(options.packageName || path.basename(sourceDir)).trim();
+
+    return {
+      cfg,
+      scriptPath,
+      sourceDir,
+      targetPath,
+      uploadMode,
+      username,
+      password,
+      retainCount,
+      packageName,
+    };
+  }
+
+  async uploadPackageToNas(options = {}) {
+    const req = this.validateNasUploadRequest(options);
+    this.nasUploading = true;
+    const startMs = Date.now();
+
+    this.stateHub.updateSection('nasUpload', {
+      running: true,
+      status: 'running',
+      sourceDir: req.sourceDir,
+      packageName: req.packageName,
+      targetPath: req.targetPath,
+      destPath: '',
+      mode: req.uploadMode,
+      startedAt: new Date(startMs).toISOString(),
+      finishedAt: null,
+      duration: '00분 00초',
+      message: `${req.packageName} -> ${req.targetPath} 업로드 중...`,
+    });
+
+    this.stateHub.appendLog(`☁ [NAS 업로드 시작] ${req.packageName} -> ${req.targetPath} (방식: ${req.uploadMode})`, 'cyan');
+
+    const psArgs = [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      req.scriptPath,
+      '-PackageDir',
+      req.sourceDir,
+      '-NasTargetPath',
+      req.targetPath,
+      '-UploadMode',
+      req.uploadMode,
+      '-RetainCount',
+      String(req.retainCount),
+    ];
+    if (req.packageName) {
+      psArgs.push('-PackageName', req.packageName);
+    }
+
+    let destPath = '';
+    let lastErrorLine = '';
+    let exitCode = -1;
+
+    try {
+      const { proc, promise } = spawnStreamed(
+        'powershell.exe',
+        psArgs,
+        {
+          env: {
+            BSK_NAS_USERNAME: req.username,
+            BSK_NAS_PASSWORD: req.password,
+          },
+        },
+        (line, stream) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          const destMatch = trimmed.match(/^\[NAS_UPLOAD_DEST\]\s+(.+)$/);
+          if (destMatch) {
+            destPath = destMatch[1].trim();
+            return;
+          }
+          let level = stream === 'stderr' ? 'error' : 'info';
+          if (trimmed.startsWith('✔') || /업로드 완료/i.test(trimmed)) level = 'success';
+          else if (/경고|⚠/i.test(trimmed)) level = 'warn';
+          else if (stream === 'stderr' || /실패|오류|Write-Error/i.test(trimmed)) {
+            level = 'error';
+            lastErrorLine = trimmed;
+          }
+          this.stateHub.appendLog(`[NAS] ${line}`, level);
+        }
+      );
+      this.activeNasProc = proc;
+      exitCode = await promise;
+    } finally {
+      this.activeNasProc = null;
+      this.nasUploading = false;
+    }
+
+    const durationStr = formatDuration(Date.now() - startMs);
+    if (exitCode === 0 && !destPath) {
+      destPath = path.join(req.targetPath, req.uploadMode === 'zip' ? `${req.packageName}.zip` : req.packageName);
+    }
+
+    const ok = exitCode === 0;
+    const message = ok
+      ? `업로드 완료 (${durationStr})`
+      : lastErrorLine || `NAS 업로드 실패 (ExitCode=${exitCode})`;
+
+    this.stateHub.updateSection('nasUpload', {
+      running: false,
+      status: ok ? 'success' : 'failed',
+      destPath: ok ? destPath : '',
+      finishedAt: new Date().toISOString(),
+      duration: durationStr,
+      message,
+    });
+
+    return { ok, code: exitCode, destPath: ok ? destPath : '', duration: durationStr, message };
+  }
+
+  stopNasUpload() {
+    if (this.activeNasProc && this.activeNasProc.pid) {
+      killProcessTree(this.activeNasProc.pid);
+      this.stateHub.appendLog('■ 사용자가 진행 중인 NAS 업로드를 중단했습니다.', 'warn');
+      return { ok: true };
+    }
+    return { ok: false, message: '현재 실행 중인 NAS 업로드가 없습니다.' };
+  }
+
+  async testNasConnection(override = {}) {
+    const cfg = this.configStore.get();
+    const scriptPath = this.configStore.resolveScriptPath('Upload-PackageToNas.ps1');
+    if (!fs.existsSync(scriptPath)) {
+      throw new Error(`Upload-PackageToNas.ps1 스크립트를 찾을 수 없습니다: ${scriptPath}`);
+    }
+    const targetPath = String(override.targetPath !== undefined ? override.targetPath : cfg.NasUploadTargetPath || '').trim();
+    if (!targetPath) {
+      throw new Error('NAS 대상 경로를 먼저 입력해 주세요.');
+    }
+    const username = String(override.username !== undefined ? override.username : cfg.NasUploadUsername || '').trim();
+    const password = String(override.password !== undefined ? override.password : cfg.NasUploadPassword || '');
+
+    const r = await execCapture(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-NasTargetPath', targetPath, '-TestConnection'],
+      {
+        timeoutMs: 20000,
+        env: {
+          BSK_NAS_USERNAME: username,
+          BSK_NAS_PASSWORD: password,
+        },
+      }
+    );
+    const outMsg = (r.stdout || r.stderr || '').trim();
+    return {
+      ok: r.code === 0,
+      message: r.code === 0 ? outMsg || `NAS 연결 및 쓰기 확인 완료: ${targetPath}` : outMsg || `NAS 연결 실패 (ExitCode=${r.code})`,
+    };
   }
 
   stopBuild() {
@@ -371,37 +614,36 @@ class BuildService {
       const slackScript = this.configStore.resolveScriptPath('Send-SlackReport.ps1');
       if (fs.existsSync(slackScript)) {
         this.stateHub.appendLog('[Slack] 빌드 결과 리포트 전송 중...', 'cyan');
-        const r = await execCapture(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            slackScript,
-            '-ProjectName',
-            info.projectName,
-            '-ExitCode',
-            String(info.exitCode),
-            '-BuildMode',
-            info.mode,
-            '-BranchName',
-            info.branch,
-            '-CommitHash',
-            info.ref,
-            '-CommitAuthor',
-            info.author,
-            '-CommitMsg',
-            info.message,
-            '-Duration',
-            info.duration,
-            '-LogArchiveDir',
-            info.logArchiveDir,
-            '-UATLogFile',
-            info.uatLogFile,
-          ],
-          { timeoutMs: 30000 }
-        );
+        const slackArgs = [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          slackScript,
+          '-ProjectName',
+          info.projectName,
+          '-ExitCode',
+          String(info.exitCode),
+          '-BuildMode',
+          info.mode,
+          '-BranchName',
+          info.branch,
+          '-CommitHash',
+          info.ref,
+          '-CommitAuthor',
+          info.author,
+          '-CommitMsg',
+          info.message,
+          '-Duration',
+          info.duration,
+          '-LogArchiveDir',
+          info.logArchiveDir,
+          '-UATLogFile',
+          info.uatLogFile,
+        ];
+        if (info.nasUploadPath) slackArgs.push('-NasUploadPath', info.nasUploadPath);
+        if (info.nasUploadStatus) slackArgs.push('-NasUploadStatus', info.nasUploadStatus);
+        const r = await execCapture('powershell.exe', slackArgs, { timeoutMs: 30000 });
         results.slack = r.code === 0;
         this.stateHub.appendLog(r.code === 0 ? '✔ [Slack] 리포트 전송 완료' : `[Slack 오류] ${r.stderr}`, r.code === 0 ? 'success' : 'error');
       }
@@ -411,37 +653,36 @@ class BuildService {
       const discordScript = this.configStore.resolveScriptPath('Send-DiscordReport.ps1');
       if (fs.existsSync(discordScript)) {
         this.stateHub.appendLog('[Discord] Webhook 빌드 리포트 전송 중...', 'cyan');
-        const r = await execCapture(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            discordScript,
-            '-ProjectName',
-            info.projectName,
-            '-ExitCode',
-            String(info.exitCode),
-            '-BuildMode',
-            info.mode,
-            '-BranchName',
-            info.branch,
-            '-CommitHash',
-            info.ref,
-            '-CommitAuthor',
-            info.author,
-            '-CommitMsg',
-            info.message,
-            '-Duration',
-            info.duration,
-            '-LogArchiveDir',
-            info.logArchiveDir,
-            '-UATLogFile',
-            info.uatLogFile,
-          ],
-          { timeoutMs: 30000 }
-        );
+        const discordArgs = [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          discordScript,
+          '-ProjectName',
+          info.projectName,
+          '-ExitCode',
+          String(info.exitCode),
+          '-BuildMode',
+          info.mode,
+          '-BranchName',
+          info.branch,
+          '-CommitHash',
+          info.ref,
+          '-CommitAuthor',
+          info.author,
+          '-CommitMsg',
+          info.message,
+          '-Duration',
+          info.duration,
+          '-LogArchiveDir',
+          info.logArchiveDir,
+          '-UATLogFile',
+          info.uatLogFile,
+        ];
+        if (info.nasUploadPath) discordArgs.push('-NasUploadPath', info.nasUploadPath);
+        if (info.nasUploadStatus) discordArgs.push('-NasUploadStatus', info.nasUploadStatus);
+        const r = await execCapture('powershell.exe', discordArgs, { timeoutMs: 30000 });
         results.discord = r.code === 0;
         this.stateHub.appendLog(
           r.code === 0 ? '✔ [Discord] Webhook 리포트 전송 완료' : `[Discord 오류] ${r.stderr}`,

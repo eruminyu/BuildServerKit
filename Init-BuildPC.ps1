@@ -36,6 +36,7 @@ $FilesToCopy = @(
     "Send-DiscordReport.ps1",
     "Sync-P4ToGitHub.ps1",
     "Backup-P4Server.ps1",
+    "Upload-PackageToNas.ps1",
     "github_workflow_build.yml",
     "github_workflow_p4_build.yml",
     "author_map.example.json",

@@ -44,6 +44,19 @@ class StateHub {
         workflowType: 'none', // none | git | perforce
         summary: '저장소 연결 후 확인 가능',
       },
+      nasUpload: {
+        running: false,
+        status: 'idle', // idle | running | success | failed
+        sourceDir: '',
+        packageName: '',
+        targetPath: '',
+        destPath: '',
+        mode: 'folder',
+        startedAt: null,
+        finishedAt: null,
+        duration: '',
+        message: '대기 중',
+      },
     };
 
     this.consoleLines = [];

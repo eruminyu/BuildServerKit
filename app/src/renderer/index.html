@@ -21,7 +21,7 @@
             </svg>
           </div>
           <span>BuildServerKit Studio</span>
-          <span class="brand-version">v2.4.1</span>
+          <span class="brand-version">v2.5.0</span>
         </div>
         <span id="topVcsChip" class="vcs-chip">Perforce Hybrid</span>
       </div>
@@ -139,6 +139,7 @@
               <button id="btnDashRefresh" class="btn btn-sm">↻ 상태 새로고침</button>
               <button id="btnDashOpenLogs" class="btn btn-sm local-only">로그 폴더</button>
               <button id="btnDashOpenPkgs" class="btn btn-sm local-only">패키지 폴더</button>
+              <button id="btnDashNasUpload" class="btn btn-sm btn-primary local-only">☁ NAS 업로드</button>
             </div>
           </div>
 
@@ -304,13 +305,87 @@
                     <th style="width:110px;">용량</th>
                     <th style="width:165px;">생성 시각</th>
                     <th style="width:130px;">보관 상태</th>
-                    <th style="width:140px; text-align:right;">작업</th>
+                    <th style="width:230px; text-align:right;">작업</th>
                   </tr>
                 </thead>
                 <tbody id="pkgArchiveTableBody">
                   <tr><td colspan="6" class="empty-state">보관된 패키징 빌드가 없습니다.</td></tr>
                 </tbody>
               </table>
+            </div>
+          </div>
+
+          <!-- Optional FullPackage NAS Upload Settings -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">
+                  <span>☁️ 풀패키징 NAS 자동 업로드 (선택사항)</span>
+                  <span id="nasStatusBadge" class="badge badge-slate">사용안함 (선택)</span>
+                </div>
+                <div class="card-desc">FullPackage 성공 직후 결과물을 지정한 NAS(SMB 공유 폴더 / 네트워크 드라이브)로 자동 업로드하거나, 원하는 시점에 경로를 지정해 수동 업로드할 수 있습니다.</div>
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="btnNasTestConn" class="btn btn-sm local-only">🔌 연결 테스트</button>
+                <button id="btnNasOpenUploadModal" class="btn btn-sm btn-primary local-only">☁ 경로 지정해 수동 업로드</button>
+              </div>
+            </div>
+
+            <div class="toggle-row" style="margin-bottom:14px;">
+              <div>
+                <div class="toggle-label-title">전체 패키징(FullPackage) 성공 시 NAS로 자동 업로드</div>
+                <div class="toggle-label-sub">기본값은 꺼짐(선택사항)입니다. 켜두면 빌드 PC / GitHub Actions 풀패키징 성공 시마다 아래 NAS 경로로 자동 전송합니다. (실패해도 로컬 패키지는 안전 유지)</div>
+              </div>
+              <label class="switch">
+                <input id="chkAutoUploadNas" type="checkbox" />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+
+            <div class="form-grid">
+              <div class="field full">
+                <label>기본 NAS 업로드 대상 경로 (UNC 공유폴더 또는 네트워크 드라이브)</label>
+                <div class="input-group">
+                  <input id="txtNasTargetPath" class="input mono" placeholder="예: \\192.168.0.10\Builds\MyProject 또는 Z:\GameBuilds" />
+                  <button class="btn btn-sm pick-folder-btn local-only" data-target="txtNasTargetPath">찾아보기</button>
+                  <button id="btnNasOpenTargetDir" class="btn btn-sm local-only">열기</button>
+                </div>
+                <span class="field-hint">수동 업로드 시 기본 경로로 채워지며, 업로드 버튼을 누를 때마다 다른 경로를 지정할 수도 있습니다.</span>
+              </div>
+              <div class="field">
+                <label>업로드 방식</label>
+                <select id="selNasUploadMode" class="select">
+                  <option value="folder">폴더 그대로 복사 (robocopy · 고속 증분)</option>
+                  <option value="zip">단일 ZIP 압축 후 업로드 (.zip)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>NAS 보관 개수 제한 (0 = 무제한 · 삭제 안 함)</label>
+                <input id="numNasRetainCount" type="number" min="0" max="200" class="input mono" value="0" />
+                <span class="field-hint">0이면 NAS의 기존 파일을 정리하지 않습니다. 1 이상 설정 시 BuildServerKit 패키지만 최신 N개 유지합니다.</span>
+              </div>
+              <div class="field">
+                <label>선택: SMB 계정 (자격증명이 필요한 NAS일 때만 입력)</label>
+                <input id="txtNasUsername" class="input mono" placeholder="예: DOMAIN\builder 또는 nasuser (비워두면 Windows 현재 세션 사용)" />
+              </div>
+              <div class="field">
+                <label>선택: SMB 비밀번호</label>
+                <input id="txtNasPassword" type="password" class="input mono" placeholder="자격증명 필요 시 입력" />
+              </div>
+            </div>
+
+            <div id="nasLiveStatusBox" class="nas-status-bar" style="display:none; margin-top:14px;">
+              <div class="nas-status-bar-main">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span id="nasLiveStatusBadge" class="badge badge-slate">대기 중</span>
+                  <strong id="nasLiveStatusTitle" class="nas-status-bar-title">NAS 업로드 대기 중</strong>
+                </div>
+                <div id="nasLiveStatusSub" class="nas-status-bar-sub">-</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button id="btnNasStopUpload" class="btn btn-sm btn-danger local-only" style="display:none;">■ 업로드 중단</button>
+                <button id="btnNasOpenUploadedDir" class="btn btn-sm local-only" style="display:none;">📂 업로드 경로 열기</button>
+              </div>
             </div>
           </div>
 
@@ -1850,6 +1925,68 @@
       <div class="modal-footer">
         <button class="btn btn-ghost close-modal" data-modal="modalUeProject">닫기</button>
         <button id="btnUeGenCreate" class="btn btn-primary btn-lg">✨ 빈 UE5 프로젝트 생성</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 5: NAS Upload (Path Picker & Mode Selection) -->
+  <div id="modalNasUpload" class="modal-backdrop">
+    <div class="modal-dialog" style="max-width:680px;">
+      <div class="modal-header">
+        <div>
+          <div class="card-title">☁️ 패키징 결과물 NAS 업로드 — 경로 지정</div>
+          <div class="card-desc">업로드할 풀패키징 결과물과 저장할 NAS 폴더 경로를 지정한 뒤 업로드를 시작합니다.</div>
+        </div>
+        <button class="btn btn-ghost btn-sm close-modal" data-modal="modalNasUpload">✕</button>
+      </div>
+
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
+        <div class="field">
+          <label>1) 업로드할 패키징 결과물 선택</label>
+          <select id="selNasModalPkg" class="select"></select>
+        </div>
+
+        <div class="field">
+          <label>원본 패키지 폴더 경로</label>
+          <div class="input-group">
+            <input id="txtNasModalSrcDir" class="input mono" placeholder="C:\BuildArchive\Packages\..." />
+            <button id="btnNasModalPickSrc" class="btn btn-sm">📂 폴더 선택</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>2) 업로드할 NAS 대상 경로 지정</label>
+          <div class="input-group">
+            <input id="txtNasModalDestDir" class="input mono" placeholder="\\192.168.0.10\Builds\MyProject 또는 Z:\GameBuilds" />
+            <button id="btnNasModalPickDest" class="btn btn-sm btn-primary">📂 경로 지정 (찾아보기)</button>
+          </div>
+          <span class="field-hint">네트워크 공유 폴더(<code>\\서버\공유폴더</code>), Tailscale 공유, 또는 마운트된 네트워크 드라이브를 지정하세요.</span>
+        </div>
+
+        <div class="field">
+          <label>3) 업로드 방식</label>
+          <div class="segmented" id="segNasModalMode">
+            <button type="button" data-mode="folder" class="active">폴더 그대로 복사 (robocopy)</button>
+            <button type="button" data-mode="zip">단일 ZIP 압축 (.zip)</button>
+          </div>
+        </div>
+
+        <div id="lblNasModalPreview" class="nas-preview-box">
+          최종 업로드 경로: -
+        </div>
+
+        <label style="display:inline-flex; align-items:center; gap:7px; font-size:12.5px; color:var(--text-secondary); cursor:pointer;">
+          <input id="chkNasModalSaveDefault" type="checkbox" />
+          <span>지정한 NAS 경로·방식을 빌드머신 기본 설정으로 저장</span>
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn close-modal" data-modal="modalNasUpload">취소</button>
+        <div style="display:flex; gap:8px; margin-left:auto;">
+          <button id="btnNasModalTest" class="btn">🔌 경로 연결 테스트</button>
+          <button id="btnNasModalStart" class="btn btn-primary btn-lg">☁ 이 경로로 NAS 업로드 시작</button>
+        </div>
       </div>
     </div>
   </div>

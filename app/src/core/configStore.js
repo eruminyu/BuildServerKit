@@ -43,6 +43,13 @@ const DEFAULT_CONFIG = {
   EnablePackageRetention: true,
   MaxRetainedPackages: 10,
 
+  AutoUploadPackageToNas: false,
+  NasUploadTargetPath: '',
+  NasUploadMode: 'folder',
+  NasUploadUsername: '',
+  NasUploadPassword: '',
+  NasUploadRetainCount: 0,
+
   SlackBotToken: '',
   SlackChannelId: '',
   AutoSendSlack: true,
@@ -112,6 +119,14 @@ class ConfigStore {
     out.MaxRetainedPackages = Number.isFinite(maxPkgs) && maxPkgs >= 1 ? Math.min(200, Math.round(maxPkgs)) : 10;
     out.EnablePackageRetention = Boolean(out.EnablePackageRetention);
 
+    out.AutoUploadPackageToNas = Boolean(out.AutoUploadPackageToNas);
+    out.NasUploadTargetPath = String(out.NasUploadTargetPath || '').trim();
+    out.NasUploadMode = out.NasUploadMode === 'zip' ? 'zip' : 'folder';
+    out.NasUploadUsername = String(out.NasUploadUsername || '').trim();
+    out.NasUploadPassword = String(out.NasUploadPassword || '');
+    const nasRetain = Number(out.NasUploadRetainCount);
+    out.NasUploadRetainCount = Number.isFinite(nasRetain) && nasRetain >= 1 ? Math.min(200, Math.round(nasRetain)) : 0;
+
     const retainCp = Number(out.P4RetainCheckpoints);
     out.P4RetainCheckpoints = Number.isFinite(retainCp) && retainCp >= 1 ? Math.min(60, Math.round(retainCp)) : 7;
 
@@ -138,6 +153,8 @@ class ConfigStore {
     safe.DiscordWebhookUrl = safe.DiscordWebhookUrl ? '••••••••' : '';
     safe.RunnerToken = safe.RunnerToken ? '••••••••' : '';
     safe.RemoteWebDashboardPin = safe.RemoteWebDashboardPin ? '••••' : '';
+    safe.NasUploadPassword = safe.NasUploadPassword ? '••••••••' : '';
+    safe.NasUploadUsername = safe.NasUploadUsername ? '••••' : '';
     return safe;
   }
 

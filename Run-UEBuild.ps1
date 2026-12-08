@@ -13,7 +13,11 @@
     [string]$CommitAuthor = "",
     [string]$CommitMsg = "",
     [Nullable[bool]]$EnablePackageRetention = $null,
-    [int]$MaxRetainedPackages = 0
+    [int]$MaxRetainedPackages = 0,
+    [Nullable[bool]]$AutoUploadPackageToNas = $null,
+    [string]$NasUploadTargetPath = "",
+    [ValidateSet("", "folder", "zip")]
+    [string]$NasUploadMode = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -46,6 +50,15 @@ if (Test-Path $ConfigPath) {
         if ($MaxRetainedPackages -le 0 -and $Cfg.MaxRetainedPackages -gt 0) {
             $MaxRetainedPackages = [int]$Cfg.MaxRetainedPackages
         }
+        if ($null -eq $AutoUploadPackageToNas -and $null -ne $Cfg.AutoUploadPackageToNas) {
+            $AutoUploadPackageToNas = [bool]$Cfg.AutoUploadPackageToNas
+        }
+        if ([string]::IsNullOrWhiteSpace($NasUploadTargetPath) -and $Cfg.NasUploadTargetPath) {
+            $NasUploadTargetPath = [string]$Cfg.NasUploadTargetPath
+        }
+        if ([string]::IsNullOrWhiteSpace($NasUploadMode) -and $Cfg.NasUploadMode) {
+            $NasUploadMode = [string]$Cfg.NasUploadMode
+        }
     } catch {}
 }
 
@@ -66,6 +79,8 @@ if ([string]::IsNullOrWhiteSpace($UE5Root)) {
 if ([string]::IsNullOrWhiteSpace($UE5Root)) { $UE5Root = "C:\Program Files\Epic Games\UE_5.5" }
 if ($null -eq $EnablePackageRetention) { $EnablePackageRetention = $true }
 if ($MaxRetainedPackages -le 0) { $MaxRetainedPackages = 10 }
+if ($null -eq $AutoUploadPackageToNas) { $AutoUploadPackageToNas = $false }
+if ([string]::IsNullOrWhiteSpace($NasUploadMode)) { $NasUploadMode = "folder" }
 
 if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
     $FirstRepo = Get-ChildItem -Path "C:\BuildSystem\Workspace" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -278,8 +293,10 @@ $StartTime = Get-Date
 $ExitCode = $LASTEXITCODE
 $Elapsed = (Get-Date) - $StartTime
 $Duration = "{0:D2}분 {1:D2}초" -f [int]$Elapsed.TotalMinutes, $Elapsed.Seconds
+$NasUploadedDest = ""
+$NasUploadStatus = ""
 
-# 패키징 성공 시: 게임 옵션 런처 동봉 + 오래된 패키징 빌드 자동 보관 개수 정리
+# 패키징 성공 시: 게임 옵션 런처 동봉 + 선택적 NAS 자동 업로드 + 오래된 패키징 빌드 자동 보관 개수 정리
 if ($BuildMode -eq "FullPackage" -and $ExitCode -eq 0 -and $PackageOutDir -and (Test-Path $PackageOutDir)) {
     $MgrExe = Join-Path $ScriptDir "UE_BuildManager.exe"
     if (-not (Test-Path $MgrExe)) { $MgrExe = "C:\BuildSystem\Scripts\UE_BuildManager.exe" }
@@ -292,6 +309,46 @@ if ($BuildMode -eq "FullPackage" -and $ExitCode -eq 0 -and $PackageOutDir -and (
         $GenLnch   = if ($Cfg -and ($null -ne $Cfg.GenerateLauncherOnPackage)) { [bool]$Cfg.GenerateLauncherOnPackage } else { $true }
         if ($GenLnch) {
             & $MgrExe --make-launcher $PackageOutDir $ProjectName $DefPreset $DefRes $DefWin $DefFps $DefVSync | Out-Null
+        }
+    }
+
+    # 선택적 NAS 자동 업로드 (실패하더라도 로컬 패키징 결과 및 보관 정책은 안전 유지)
+    if ($AutoUploadPackageToNas) {
+        if ([string]::IsNullOrWhiteSpace($NasUploadTargetPath)) {
+            Write-Warning "[NAS 자동 업로드 건너뜀] NasUploadTargetPath가 설정되지 않았습니다."
+        } else {
+            $NasScript = Join-Path $ScriptDir "Upload-PackageToNas.ps1"
+            if (-not (Test-Path $NasScript)) { $NasScript = "C:\BuildSystem\Scripts\Upload-PackageToNas.ps1" }
+            if (Test-Path $NasScript) {
+                Write-Host "`n[NAS 업로드] 풀패키징 결과물을 NAS로 전송 중 ($NasUploadTargetPath)..." -ForegroundColor Cyan
+                & $NasScript `
+                    -PackageDir $PackageOutDir `
+                    -NasTargetPath $NasUploadTargetPath `
+                    -UploadMode $NasUploadMode `
+                    -ConfigPath $ConfigPath 2>&1 | ForEach-Object {
+                        $LineStr = "$_"
+                        Write-Host $LineStr
+                        if ($LineStr -match '^\[NAS_UPLOAD_DEST\]\s+(.+)$') {
+                            $NasUploadedDest = $Matches[1].Trim()
+                        }
+                    }
+                $NasCode = $LASTEXITCODE
+                if ($NasCode -eq 0) {
+                    if ([string]::IsNullOrWhiteSpace($NasUploadedDest)) {
+                        $Leaf = Split-Path -Leaf $PackageOutDir
+                        $NasUploadedDest = if ($NasUploadMode -eq "zip") { Join-Path $NasUploadTargetPath "$Leaf.zip" } else { Join-Path $NasUploadTargetPath $Leaf }
+                    }
+                    $NasUploadStatus = "성공"
+                    Add-Content -Path "$LogArchiveDir\Build_Info.txt" -Value "NAS Upload    : $NasUploadedDest" -Encoding utf8
+                } else {
+                    $NasUploadedDest = ""
+                    $NasUploadStatus = "실패 (ExitCode=$NasCode)"
+                    Write-Warning "[NAS 자동 업로드 실패] $NasUploadStatus — 로컬 패키지는 정상 보관됩니다: $PackageOutDir"
+                    Add-Content -Path "$LogArchiveDir\Build_Info.txt" -Value "NAS Upload    : FAILED (ExitCode=$NasCode)" -Encoding utf8
+                }
+            } else {
+                Write-Warning "[NAS 자동 업로드 건너뜀] Upload-PackageToNas.ps1 스크립트를 찾을 수 없습니다."
+            }
         }
     }
 
@@ -356,7 +413,9 @@ if ($AutoSlack) {
             -CommitMsg $CommitMsg `
             -Duration $Duration `
             -LogArchiveDir $LogArchiveDir `
-            -UATLogFile $UATLogFile
+            -UATLogFile $UATLogFile `
+            -NasUploadPath $NasUploadedDest `
+            -NasUploadStatus $NasUploadStatus
     }
 }
 
@@ -374,7 +433,9 @@ if ($AutoDiscord) {
             -CommitMsg $CommitMsg `
             -Duration $Duration `
             -LogArchiveDir $LogArchiveDir `
-            -UATLogFile $UATLogFile
+            -UATLogFile $UATLogFile `
+            -NasUploadPath $NasUploadedDest `
+            -NasUploadStatus $NasUploadStatus
     }
 }
 
