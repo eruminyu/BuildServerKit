@@ -21,7 +21,7 @@
             </svg>
           </div>
           <span>BuildServerKit Studio</span>
-          <span class="brand-version">v2.5.0</span>
+          <span class="brand-version">v2.6.0</span>
         </div>
         <span id="topVcsChip" class="vcs-chip">Perforce Hybrid</span>
       </div>
@@ -1439,6 +1439,16 @@
                   <button class="btn btn-sm pick-folder-btn local-only" data-target="txtSharedAssetsDir">찾아보기</button>
                 </div>
               </div>
+            </div>
+            <div class="toggle-row" style="margin-top:14px;">
+              <div>
+                <div class="toggle-label-title">엔진 버전 변경 시 QuickVerify 캐시 자동 정리 (Intermediate · Saved\Cooked)</div>
+                <div class="toggle-label-sub">UE 메이저/마이너 버전 변경 감지 시 낡은 증분 쿠킹 캐시를 자동 삭제하고 1회 비증분으로 빌드합니다. 끄면 경고 안내만 출력합니다.</div>
+              </div>
+              <label class="switch">
+                <input id="chkAutoCleanCacheUpgrade" type="checkbox" />
+                <span class="switch-slider"></span>
+              </label>
             </div>
           </div>
 

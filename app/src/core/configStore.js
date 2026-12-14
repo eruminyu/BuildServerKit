@@ -39,6 +39,7 @@ const DEFAULT_CONFIG = {
   DefaultFrameRateLimit: 0,
   DefaultVSync: false,
   GenerateLauncherOnPackage: true,
+  AutoCleanCacheOnEngineUpgrade: false,
 
   EnablePackageRetention: true,
   MaxRetainedPackages: 10,
@@ -118,6 +119,7 @@ class ConfigStore {
     const maxPkgs = Number(out.MaxRetainedPackages);
     out.MaxRetainedPackages = Number.isFinite(maxPkgs) && maxPkgs >= 1 ? Math.min(200, Math.round(maxPkgs)) : 10;
     out.EnablePackageRetention = Boolean(out.EnablePackageRetention);
+    out.AutoCleanCacheOnEngineUpgrade = Boolean(out.AutoCleanCacheOnEngineUpgrade);
 
     out.AutoUploadPackageToNas = Boolean(out.AutoUploadPackageToNas);
     out.NasUploadTargetPath = String(out.NasUploadTargetPath || '').trim();

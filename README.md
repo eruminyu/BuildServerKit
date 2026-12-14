@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🛠️ BuildServerKit Studio `v2.5.0`
+# 🛠️ BuildServerKit Studio `v2.6.0`
 
 **여유 노트북(또는 전용 PC) 1대를 클릭 몇 번으로 Unreal Engine 5 올인원 빌드 서버로 만들어 주는 데스크톱 매니저**  
 *Perforce 하이브리드 자동 미러링 · GUI 원클릭 P4 서버 세팅 · GitHub Actions Self-Hosted Runner · 팀원 GitHub 프로필 연동 · 패키지 자동 보관 정리 · Discord/Slack 리포트 · Tailscale 원격 웹 대시보드*
@@ -63,7 +63,8 @@ flowchart LR
 
 ## ✨ 주요 기능
 
-* **📜 Perforce 서버 로그 기록 & 실시간 접속 진단 뷰어 (`v2.4.0` 신규!):** `[Perforce 서버 로그]` 탭에서 Windows 서비스 레지스트리(`P4ROOT`/`P4LOG`)와 `p4 info`를 자동 탐지해 **P4D 서버 로그·로그인/인증 실패·네트워크 에러·최근 접속 클라이언트 IP 현황**을 실시간 필터링·검색합니다. `p4 configure` 구조화 로그 자동 로테이션(`auth.csv` / `errors.csv`) 설정, 스튜디오 감사 로그(`C:\BuildArchive\P4ServerLogs\`) 자동 기록, 진단 스냅샷 저장을 지원합니다.
+* **🔍 UE 5.x 통합 자동 탐색 · `.uproject` 버전 불일치 사전 차단 · MSVC 툴체인 호환성 진단 (`v2.6.0` 신규!):** `HKCU\...\Builds`·`HKLM`·`LauncherInstalled.dat`·`%USERPROFILE%\Epic Games`·중첩 `UE_5*\UE_5*` 경로를 통합 스캔해 `Build.version` JSON 기준으로 최신 엔진을 자동 탐지합니다. 빌드 직전 `.uproject` `EngineAssociation`과 `UE5Root` 불일치를 사전 차단(일치 엔진 경로 안내 포함)하며, UE `Windows_SDK.json`과 `cl.exe` 실제 파일/제품 버전을 대조해 Banned MSVC(예: UE 5.9의 `14.51.x`)만 설치된 환경을 경고하고 VS 연도별 권장 컴포넌트를 안내합니다. 엔진 메이저/마이너 업그레이드 시 `QuickVerify(-iterate)`의 낡은 `Intermediate`/`Saved\Cooked` 캐시 정리 경고 및 선택적 자동 정리(`AutoCleanCacheOnEngineUpgrade`)도 지원합니다.
+* **📜 Perforce 서버 로그 기록 & 실시간 접속 진단 뷰어 (`v2.4.0`):** `[Perforce 서버 로그]` 탭에서 Windows 서비스 레지스트리(`P4ROOT`/`P4LOG`)와 `p4 info`를 자동 탐지해 **P4D 서버 로그·로그인/인증 실패·네트워크 에러·최근 접속 클라이언트 IP 현황**을 실시간 필터링·검색합니다. `p4 configure` 구조화 로그 자동 로테이션(`auth.csv` / `errors.csv`) 설정, 스튜디오 감사 로그(`C:\BuildArchive\P4ServerLogs\`) 자동 기록, 진단 스냅샷 저장을 지원합니다.
 * **🛡️ 관리자 12시간 세션 만료 자동 보호 & 비밀번호 미설정 계정 감지 (`v2.4.0`):** Perforce 기본 12시간 관리자 티켓이 만료돼도 무기한 `p4bot` 티켓으로 **팀원 목록·P4 이메일·파이프라인 연결 상태(Stream/Typemap/워크스페이스)를 끊김 없이 표시**하고, 인라인 **관리자 빠른 재로그인 · 12시간 만료 해제(`team_long_session`) · `⚠ 비번 미설정` 배지**를 제공합니다.
 * **✨ 최초 실행 5단계 설정 마법사 & PC 환경 자동 진단:** 새 PC에서 처음 실행하면 **UE5(`UE_5.*` 자동 탐지) · Visual Studio C++(MSVC) · Git · Perforce(CLI/P4D·Unicode·티켓) · Tailscale · RAM/SSD · Runner** 상태를 자동 진단하고, 단계별 주의사항 가이드와 원클릭 설치를 제공합니다.
 * **📦 빈 UE5 프로젝트 원클릭 생성기 + Perforce `CL #1` 자동 Submit (`v2.3.0` 신규!):** 사용자 PC에 **실제로 설치된 UE5 버전 목록 중에서만 선택**해 공식 `TP_Blank`(C++) / `TP_BlankBP`(Blueprint) 템플릿으로 캐시 0개 + `.p4ignore`/`.gitignore` 포함 정석 프로젝트를 생성하고, 원하면 관리자 계정으로 Perforce에 **`CL #1` 최초 Submit + `ws-build-full` 동기화**까지 한 번에 완료합니다 *(임시 워크스페이스 자동 삭제 · 기존 `.uproject` 덮어쓰기 차단)*.
@@ -287,7 +288,7 @@ Perforce 기본 로그인 티켓 유효시간은 **12시간**입니다. `p4bot`�
 | **`Sync-P4ToGitHub.ps1`** | 워터마크 순차 처리 P4 → GitHub 코드 & 에셋 1줄 요약 자동 미러링 스크립트 |
 | **`github_workflow_p4_build.yml`** | Perforce 하이브리드 전용 GitHub Actions 워크플로우 템플릿 (ExecutionPolicy Bypass · 야간 빌드 선택) |
 | **`github_workflow_build.yml`** | 기존 Git 단독 모드용 GitHub Actions 워크플로우 템플릿 |
-| **`Run-UEBuild.ps1`** | UE5 빌드·쿠킹·패키징 + 복수 `.uproject` 가드 + 선택적 NAS 자동 업로드 + 보관 개수 자동 정리 + 런처 동봉 + 알림 호출 |
+| **`Run-UEBuild.ps1`** | UE5 4종 통합 탐색 + `.uproject`/엔진 버전 불일치 사전 차단 + 업그레이드 캐시 감지/정리 + 복수 `.uproject` 가드 + 선택적 NAS 자동 업로드 + 보관 개수 정리 + 런처 동봉 + 알림 호출 |
 | **`Upload-PackageToNas.ps1`** | `FullPackage` 결과물 NAS(SMB/UNC·드라이브) 업로드(`robocopy`/`.zip`) + 연결/쓰기 테스트 + 선택형 NAS 보관 정리 |
 | **`Send-DiscordReport.ps1`** / **`Send-SlackReport.ps1`** | Discord Webhook & Slack Bot 결과 리포트 + 에러 원본 로그 첨부 업로드 |
 | **`Backup-P4Server.ps1`** | Perforce 새벽 체크포인트 생성 + `robocopy`/`rclone` 외부 백업 + 구형 파일 정리 |

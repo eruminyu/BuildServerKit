@@ -17,7 +17,10 @@
     [Nullable[bool]]$AutoUploadPackageToNas = $null,
     [string]$NasUploadTargetPath = "",
     [ValidateSet("", "folder", "zip")]
-    [string]$NasUploadMode = ""
+    [string]$NasUploadMode = "",
+    [switch]$AllowEngineVersionMismatch,
+    [Nullable[bool]]$AutoCleanCacheOnEngineUpgrade = $null,
+    [switch]$CleanCacheOnEngineUpgrade
 )
 
 $ErrorActionPreference = "Continue"
@@ -59,24 +62,286 @@ if (Test-Path $ConfigPath) {
         if ([string]::IsNullOrWhiteSpace($NasUploadMode) -and $Cfg.NasUploadMode) {
             $NasUploadMode = [string]$Cfg.NasUploadMode
         }
+        if ($null -eq $AutoCleanCacheOnEngineUpgrade -and $null -ne $Cfg.AutoCleanCacheOnEngineUpgrade) {
+            $AutoCleanCacheOnEngineUpgrade = [bool]$Cfg.AutoCleanCacheOnEngineUpgrade
+        }
     } catch {}
+}
+
+if ($CleanCacheOnEngineUpgrade) { $AutoCleanCacheOnEngineUpgrade = $true }
+if ($null -eq $AutoCleanCacheOnEngineUpgrade) { $AutoCleanCacheOnEngineUpgrade = $false }
+
+function Get-UEEngineVersionInfo {
+    param([string]$EngineRoot)
+    $FolderName = if (-not [string]::IsNullOrWhiteSpace($EngineRoot)) { Split-Path -Leaf $EngineRoot } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($EngineRoot)) {
+        $VerFile = Join-Path $EngineRoot "Engine\Build\Build.version"
+        if (Test-Path -LiteralPath $VerFile) {
+            try {
+                $RawJson = (Get-Content -LiteralPath $VerFile -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+                $Parsed = $RawJson | ConvertFrom-Json
+                if ($null -ne $Parsed.MajorVersion -and $null -ne $Parsed.MinorVersion) {
+                    $Maj = [int]$Parsed.MajorVersion
+                    $Min = [int]$Parsed.MinorVersion
+                    $HasPatch = ($null -ne $Parsed.PatchVersion)
+                    $Pat = if ($HasPatch) { [int]$Parsed.PatchVersion } else { 0 }
+                    return [PSCustomObject]@{
+                        Version    = if ($HasPatch) { "$Maj.$Min.$Pat" } else { "$Maj.$Min" }
+                        MajorMinor = "$Maj.$Min"
+                        Major      = $Maj
+                        Minor      = $Min
+                        Patch      = $Pat
+                        HasVersion = $true
+                        Source     = "build.version"
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    if ($FolderName -match 'UE[_-]?(\d+)\.(\d+)(?:\.(\d+))?' -or $FolderName -match '(\d+)\.(\d+)(?:\.(\d+))?') {
+        $Maj = [int]$Matches[1]
+        $Min = [int]$Matches[2]
+        $HasPatch = ($Matches.Count -gt 3 -and -not [string]::IsNullOrWhiteSpace($Matches[3]))
+        $Pat = if ($HasPatch) { [int]$Matches[3] } else { 0 }
+        return [PSCustomObject]@{
+            Version    = if ($HasPatch) { "$Maj.$Min.$Pat" } else { "$Maj.$Min" }
+            MajorMinor = "$Maj.$Min"
+            Major      = $Maj
+            Minor      = $Min
+            Patch      = $Pat
+            HasVersion = $true
+            Source     = "folder"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Version    = $FolderName
+        MajorMinor = ""
+        Major      = -1
+        Minor      = -1
+        Patch      = -1
+        HasVersion = $false
+        Source     = "unknown"
+    }
+}
+
+function Get-UProjectEngineAssociation {
+    param([string]$UProjectPath)
+    if ([string]::IsNullOrWhiteSpace($UProjectPath) -or -not (Test-Path -LiteralPath $UProjectPath)) { return $null }
+    try {
+        $RawJson = (Get-Content -LiteralPath $UProjectPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+        $Parsed = $RawJson | ConvertFrom-Json
+        $RawAssoc = if ($null -ne $Parsed.EngineAssociation) { ([string]$Parsed.EngineAssociation).Trim() } else { "" }
+        if ($RawAssoc -match '^(\d+)\.(\d+)(?:\.\d+)?$') {
+            $Maj = [int]$Matches[1]
+            $Min = [int]$Matches[2]
+            return [PSCustomObject]@{
+                Raw        = $RawAssoc
+                MajorMinor = "$Maj.$Min"
+                Major      = $Maj
+                Minor      = $Min
+                IsGuid     = $false
+            }
+        }
+        return [PSCustomObject]@{
+            Raw        = $RawAssoc
+            MajorMinor = ""
+            Major      = -1
+            Minor      = -1
+            IsGuid     = ($RawAssoc -match '^\{[0-9a-fA-F-]+\}$')
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-DetectedUE5Installations {
+    param(
+        [string]$ConfiguredRoot = "",
+        [string]$LauncherInstalledPath = "C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat",
+        [string]$UserProfileDir = $env:USERPROFILE,
+        [string[]]$ScanDrives = @("C:", "D:", "E:", "F:"),
+        [switch]$SkipRegistry
+    )
+
+    $FoundMap = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $AddCandidate = {
+        param([string]$RawPath, [string]$SourceTag, [bool]$AllowAnyMajor = $false)
+        if ([string]::IsNullOrWhiteSpace($RawPath)) { return }
+        $Clean = $RawPath.Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($Clean)) { return }
+        $Expanded = [Environment]::ExpandEnvironmentVariables($Clean)
+        try {
+            $Norm = [System.IO.Path]::GetFullPath($Expanded)
+            if ($Norm.Length -gt 3) { $Norm = $Norm.TrimEnd('\', '/') }
+        } catch { return }
+
+        $RunUatPath = Join-Path $Norm "Engine\Build\BatchFiles\RunUAT.bat"
+        if (-not (Test-Path -LiteralPath $RunUatPath)) { return }
+
+        $VerInfo = Get-UEEngineVersionInfo -EngineRoot $Norm
+        if (-not $AllowAnyMajor -and $VerInfo.HasVersion -and $VerInfo.Major -lt 5) { return }
+
+        if ($FoundMap.ContainsKey($Norm)) {
+            $Existing = $FoundMap[$Norm]
+            if ($SourceTag -and ($Existing.Sources -notcontains $SourceTag)) {
+                $Existing.Sources += $SourceTag
+            }
+            return
+        }
+
+        $FoundMap[$Norm] = [PSCustomObject]@{
+            Path          = $Norm
+            Version       = $VerInfo.Version
+            MajorMinor    = $VerInfo.MajorMinor
+            Major         = $VerInfo.Major
+            Minor         = $VerInfo.Minor
+            Patch         = $VerInfo.Patch
+            HasVersion    = $VerInfo.HasVersion
+            VersionSource = $VerInfo.Source
+            Sources       = @($SourceTag)
+            RunUAT        = $RunUatPath
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
+        & $AddCandidate $ConfiguredRoot "configured" $true
+    }
+
+    if (-not $SkipRegistry) {
+        # 1) HKCU\SOFTWARE\Epic Games\Unreal Engine\Builds (REG_SZ 값 전체)
+        try {
+            $HkcuKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("SOFTWARE\Epic Games\Unreal Engine\Builds")
+            if ($null -ne $HkcuKey) {
+                try {
+                    foreach ($ValName in $HkcuKey.GetValueNames()) {
+                        $Kind = $HkcuKey.GetValueKind($ValName)
+                        if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::String -or $Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                            $ValData = [string]$HkcuKey.GetValue($ValName, "")
+                            & $AddCandidate $ValData "hkcu" $false
+                        }
+                    }
+                } finally {
+                    $HkcuKey.Dispose()
+                }
+            }
+        } catch {}
+
+        # 2) HKLM\SOFTWARE\EpicGames\Unreal Engine (InstalledDirectory)
+        try {
+            $HklmKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\EpicGames\Unreal Engine")
+            if ($null -ne $HklmKey) {
+                try {
+                    foreach ($SubName in $HklmKey.GetSubKeyNames()) {
+                        $SubKey = $HklmKey.OpenSubKey($SubName)
+                        if ($null -ne $SubKey) {
+                            try {
+                                $InstDir = [string]$SubKey.GetValue("InstalledDirectory", "")
+                                & $AddCandidate $InstDir "hklm" $false
+                            } finally {
+                                $SubKey.Dispose()
+                            }
+                        }
+                    }
+                } finally {
+                    $HklmKey.Dispose()
+                }
+            }
+        } catch {}
+    }
+
+    # 3) C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat
+    if (-not [string]::IsNullOrWhiteSpace($LauncherInstalledPath) -and (Test-Path -LiteralPath $LauncherInstalledPath)) {
+        try {
+            $RawDat = (Get-Content -LiteralPath $LauncherInstalledPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+            $DatObj = $RawDat | ConvertFrom-Json
+            if ($DatObj -and $DatObj.InstallationList) {
+                foreach ($Item in @($DatObj.InstallationList)) {
+                    if ($Item -and ([string]$Item.AppName -match '^UE[_-]?5') -and $Item.InstallLocation) {
+                        & $AddCandidate ([string]$Item.InstallLocation) "launcher" $false
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # 4) 폴더 스캔: C:~F: 공용 폴더 + 드라이브 직하 UE_5*(및 1단계 중첩 UE_5*\UE_5*) + %USERPROFILE%\Epic Games
+    $ScanUe5Parent = {
+        param([string]$ParentDir, [bool]$IncludeNested = $false, [bool]$CheckSelf = $false)
+        if ([string]::IsNullOrWhiteSpace($ParentDir) -or -not (Test-Path -LiteralPath $ParentDir)) { return }
+        if ($CheckSelf) { & $AddCandidate $ParentDir "scan" $false }
+        $ChildDirs = @(Get-ChildItem -LiteralPath $ParentDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^UE[_-]?5' })
+        foreach ($Dir in $ChildDirs) {
+            & $AddCandidate $Dir.FullName "scan" $false
+            if ($IncludeNested) {
+                $NestedDirs = @(Get-ChildItem -LiteralPath $Dir.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^UE[_-]?5' })
+                foreach ($Sub in $NestedDirs) {
+                    & $AddCandidate $Sub.FullName "scan" $false
+                }
+            }
+        }
+    }
+
+    foreach ($Drive in $ScanDrives) {
+        $DriveRoot = if ($Drive.EndsWith("\")) { $Drive } else { "$Drive\" }
+        if (-not (Test-Path -LiteralPath $DriveRoot)) { continue }
+        & $ScanUe5Parent ([System.IO.Path]::Combine($DriveRoot, "Program Files\Epic Games")) $false $false
+        & $ScanUe5Parent ([System.IO.Path]::Combine($DriveRoot, "Epic Games")) $false $false
+        & $ScanUe5Parent ([System.IO.Path]::Combine($DriveRoot, "UnrealEngine")) $false $true
+        & $ScanUe5Parent $DriveRoot $true $false
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($UserProfileDir)) {
+        & $ScanUe5Parent (Join-Path $UserProfileDir "Epic Games") $true $false
+    }
+
+    $Sorted = @($FoundMap.Values | Sort-Object `
+        @{ Expression = { if ($_.HasVersion) { 1 } else { 0 } }; Descending = $true }, `
+        @{ Expression = { $_.Major }; Descending = $true }, `
+        @{ Expression = { $_.Minor }; Descending = $true }, `
+        @{ Expression = { $_.Patch }; Descending = $true }, `
+        @{ Expression = { $_.Version }; Descending = $true }, `
+        @{ Expression = { $_.Path }; Descending = $false })
+
+    return $Sorted
+}
+
+function Get-PreviousEngineMajorMinor {
+    param([string]$TargetProjectDir)
+    if ([string]::IsNullOrWhiteSpace($TargetProjectDir) -or -not (Test-Path -LiteralPath $TargetProjectDir)) { return $null }
+
+    $MarkerPath = Join-Path $TargetProjectDir "Saved\.bsk_last_engine_version.json"
+    if (Test-Path -LiteralPath $MarkerPath) {
+        try {
+            $Raw = (Get-Content -LiteralPath $MarkerPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+            $Obj = $Raw | ConvertFrom-Json
+            $Cand = if ($Obj.engineMajorMinor) { [string]$Obj.engineMajorMinor } else { [string]$Obj.engineVersion }
+            if ($Cand -match '^(\d+)\.(\d+)') {
+                return [PSCustomObject]@{ MajorMinor = "$($Matches[1]).$($Matches[2])"; Source = "marker" }
+            }
+        } catch {}
+    }
+
+    $RulesDir = Join-Path $TargetProjectDir "Intermediate\Build\BuildRules"
+    if (Test-Path -LiteralPath $RulesDir) {
+        $Manifests = @(Get-ChildItem -LiteralPath $RulesDir -Filter "*ModuleRulesManifest.json" -File -ErrorAction SilentlyContinue)
+        foreach ($Mf in $Manifests) {
+            try {
+                $Raw = (Get-Content -LiteralPath $Mf.FullName -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+                $Obj = $Raw | ConvertFrom-Json
+                if ($Obj.EngineVersion -and ([string]$Obj.EngineVersion -match '^(\d+)\.(\d+)')) {
+                    return [PSCustomObject]@{ MajorMinor = "$($Matches[1]).$($Matches[2])"; Source = "manifest" }
+                }
+            } catch {}
+        }
+    }
+    return $null
 }
 
 if ([string]::IsNullOrWhiteSpace($VcsMode)) { $VcsMode = if (-not [string]::IsNullOrWhiteSpace($Changelist)) { "PerforceHybrid" } else { "Git" } }
 if ([string]::IsNullOrWhiteSpace($ClientConfig)) { $ClientConfig = "Development" }
-if ([string]::IsNullOrWhiteSpace($UE5Root)) {
-    # 배포 호환성: 설치된 최신 UE_5.* 폴더를 자동 탐지
-    foreach ($BaseDir in @("C:\Program Files\Epic Games", "D:\Epic Games", "E:\Epic Games")) {
-        if (Test-Path $BaseDir) {
-            $AutoUE = Get-ChildItem -Path $BaseDir -Directory -Filter "UE_5*" -ErrorAction SilentlyContinue |
-                Where-Object { Test-Path (Join-Path $_.FullName "Engine\Build\BatchFiles\RunUAT.bat") } |
-                Sort-Object Name -Descending |
-                Select-Object -First 1
-            if ($AutoUE) { $UE5Root = $AutoUE.FullName; break }
-        }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($UE5Root)) { $UE5Root = "C:\Program Files\Epic Games\UE_5.5" }
 if ($null -eq $EnablePackageRetention) { $EnablePackageRetention = $true }
 if ($MaxRetainedPackages -le 0) { $MaxRetainedPackages = 10 }
 if ($null -eq $AutoUploadPackageToNas) { $AutoUploadPackageToNas = $false }
@@ -86,6 +351,32 @@ if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
     $FirstRepo = Get-ChildItem -Path "C:\BuildSystem\Workspace" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($FirstRepo) { $ProjectDir = $FirstRepo.FullName }
 }
+
+$DetectedUE5List = $null
+if ([string]::IsNullOrWhiteSpace($UE5Root)) {
+    # 배포 호환성: 레지스트리(HKCU/HKLM) · LauncherInstalled.dat · 폴더 스캔 통합 탐지
+    $DetectedUE5List = @(Get-DetectedUE5Installations)
+    if ($DetectedUE5List.Count -gt 0) {
+        $PreferredByProject = $null
+        if (-not [string]::IsNullOrWhiteSpace($ProjectDir) -and (Test-Path -LiteralPath $ProjectDir)) {
+            $PreUProj = @(Get-ChildItem -LiteralPath $ProjectDir -Filter "*.uproject" -File -ErrorAction SilentlyContinue)
+            if ($PreUProj.Count -eq 1) {
+                $PreAssoc = Get-UProjectEngineAssociation -UProjectPath $PreUProj[0].FullName
+                if ($PreAssoc -and -not [string]::IsNullOrWhiteSpace($PreAssoc.MajorMinor)) {
+                    $PreferredByProject = $DetectedUE5List | Where-Object { $_.MajorMinor -eq $PreAssoc.MajorMinor } | Select-Object -First 1
+                }
+            }
+        }
+        if ($PreferredByProject) {
+            $UE5Root = $PreferredByProject.Path
+            Write-Host "[UE5 자동 탐지] 프로젝트 EngineAssociation(UE $($PreferredByProject.MajorMinor)) 일치 엔진 선택: $UE5Root" -ForegroundColor DarkCyan
+        } else {
+            $UE5Root = $DetectedUE5List[0].Path
+            Write-Host "[UE5 자동 탐지] 최신 설치 엔진 선택 (UE $($DetectedUE5List[0].Version)): $UE5Root" -ForegroundColor DarkCyan
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($UE5Root)) { $UE5Root = "C:\Program Files\Epic Games\UE_5.5" }
 
 $RunUAT = "$UE5Root\Engine\Build\BatchFiles\RunUAT.bat"
 if (-not (Test-Path $RunUAT)) {
@@ -107,6 +398,40 @@ if ($UProjectItems.Count -gt 1) {
 $UProjectItem = $UProjectItems[0]
 $UProjectFile = $UProjectItem.FullName
 $ProjectName  = $UProjectItem.BaseName
+
+# .uproject EngineAssociation vs UE5Root\Engine\Build\Build.version 사전 검증
+$EngineVerInfo = Get-UEEngineVersionInfo -EngineRoot $UE5Root
+$ProjectAssoc  = Get-UProjectEngineAssociation -UProjectPath $UProjectFile
+if ($ProjectAssoc -and -not [string]::IsNullOrWhiteSpace($ProjectAssoc.MajorMinor) -and -not [string]::IsNullOrWhiteSpace($EngineVerInfo.MajorMinor)) {
+    if ($ProjectAssoc.MajorMinor -ne $EngineVerInfo.MajorMinor) {
+        if ($null -eq $DetectedUE5List) {
+            $DetectedUE5List = @(Get-DetectedUE5Installations -ConfiguredRoot $UE5Root)
+        }
+        $MatchingEngines = @($DetectedUE5List | Where-Object { $_.MajorMinor -eq $ProjectAssoc.MajorMinor })
+        $EngVerText = if ($EngineVerInfo.Version -and $EngineVerInfo.Version -ne $EngineVerInfo.MajorMinor) {
+            "UE $($EngineVerInfo.MajorMinor) ($($EngineVerInfo.Version))"
+        } else {
+            "UE $($EngineVerInfo.MajorMinor)"
+        }
+        $MismatchLines = @(
+            "엔진 버전 불일치: 프로젝트($($UProjectItem.Name))는 UE $($ProjectAssoc.MajorMinor)이지만 설정된 UE5Root는 $EngVerText 입니다.",
+            "설정된 UE5Root: $UE5Root"
+        )
+        if ($MatchingEngines.Count -gt 0) {
+            $MatchPaths = ($MatchingEngines | ForEach-Object { $_.Path }) -join ", "
+            $MismatchLines += "감지된 일치 엔진(UE $($ProjectAssoc.MajorMinor)): $MatchPaths"
+            $MismatchLines += "  -> build_manager_config.json 또는 -UE5Root를 일치하는 UE $($ProjectAssoc.MajorMinor) 경로로 변경한 뒤 다시 실행하세요. (강제 진행: -AllowEngineVersionMismatch)"
+        } else {
+            $MismatchLines += "이 PC에서 UE $($ProjectAssoc.MajorMinor) 설치 경로를 감지하지 못했습니다. UE $($ProjectAssoc.MajorMinor) 설치 여부 및 UE5Root를 확인하세요."
+        }
+        $MismatchMsg = $MismatchLines -join "`n"
+        if (-not $AllowEngineVersionMismatch) {
+            Write-Error $MismatchMsg
+            exit 1
+        }
+        Write-Warning "[엔진 버전 불일치 우회 경고] $MismatchMsg"
+    }
+}
 
 Set-Location $ProjectDir
 
@@ -194,6 +519,7 @@ New-Item -ItemType Directory -Force -Path $LogArchiveDir | Out-Null
 
 @"
 Project Name  : $ProjectName
+Engine Version: $(if ($EngineVerInfo -and $EngineVerInfo.Version) { $EngineVerInfo.Version } else { "unknown" })
 VCS Mode      : $VcsMode
 Build ID      : $BuildId
 Build Mode    : $BuildMode
@@ -242,6 +568,35 @@ if (Test-Path "$ProjectDir\Saved\Logs") {
     Remove-Item "$ProjectDir\Saved\Logs\*" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# 엔진 Major.Minor 변경 시 QuickVerify(-iterate)의 낡은 Intermediate / Saved\Cooked 캐시 감지
+$SkipIterateForUpgrade = $false
+if ($BuildMode -eq "QuickVerify" -and $EngineVerInfo -and -not [string]::IsNullOrWhiteSpace($EngineVerInfo.MajorMinor)) {
+    $PrevEngine = Get-PreviousEngineMajorMinor -TargetProjectDir $ProjectDir
+    if ($PrevEngine -and $PrevEngine.MajorMinor -ne $EngineVerInfo.MajorMinor) {
+        $StaleCacheDirs = @(@("Intermediate", "Saved\Cooked") | ForEach-Object {
+            $Abs = Join-Path $ProjectDir $_
+            if (Test-Path -LiteralPath $Abs) { [PSCustomObject]@{ Rel = $_; Abs = $Abs } }
+        })
+        if ($StaleCacheDirs.Count -gt 0) {
+            $StaleNames = ($StaleCacheDirs | ForEach-Object { $_.Rel }) -join ", "
+            if ($AutoCleanCacheOnEngineUpgrade) {
+                Write-Warning "[엔진 버전 변경 감지: UE $($PrevEngine.MajorMinor) -> UE $($EngineVerInfo.MajorMinor)] 낡은 캐시($StaleNames)를 자동 정리하고 이번 QuickVerify는 비증분(-iterate 제외)으로 실행합니다."
+                foreach ($DirItem in $StaleCacheDirs) {
+                    try {
+                        Remove-Item -LiteralPath $DirItem.Abs -Recurse -Force -ErrorAction Stop
+                        Write-Host "  [캐시 정리 완료] $($DirItem.Abs)" -ForegroundColor DarkYellow
+                    } catch {
+                        Write-Warning "  [캐시 정리 실패] $($DirItem.Rel): $($_.Exception.Message)"
+                    }
+                }
+                $SkipIterateForUpgrade = $true
+            } else {
+                Write-Warning "[엔진 버전 변경 감지: UE $($PrevEngine.MajorMinor) -> UE $($EngineVerInfo.MajorMinor)] QuickVerify(-iterate)에 이전 엔진의 낡은 캐시($StaleNames)가 남아 있어 컴파일·쿠킹 오류가 발생할 수 있습니다.`n  -> 권장 조치: 해당 폴더를 삭제하거나 -CleanCacheOnEngineUpgrade 스위치(또는 AutoCleanCacheOnEngineUpgrade 설정)를 활성화해 실행하세요."
+            }
+        }
+    }
+}
+
 # ==============================================================================
 # 5. 빌드 모드별 RunUAT.bat 인자 구성
 # ==============================================================================
@@ -256,8 +611,12 @@ if ($BuildMode -eq "QuickVerify") {
         "-platform=Win64",
         "-clientconfig=$ClientConfig",
         "-build",
-        "-cook",
-        "-iterate",
+        "-cook"
+    )
+    if (-not $SkipIterateForUpgrade) {
+        $UATArgs += "-iterate"
+    }
+    $UATArgs += @(
         "-skipstage",
         "-utf8output"
     )
@@ -295,6 +654,21 @@ $Elapsed = (Get-Date) - $StartTime
 $Duration = "{0:D2}분 {1:D2}초" -f [int]$Elapsed.TotalMinutes, $Elapsed.Seconds
 $NasUploadedDest = ""
 $NasUploadStatus = ""
+
+if ($ExitCode -eq 0 -and $EngineVerInfo -and -not [string]::IsNullOrWhiteSpace($EngineVerInfo.MajorMinor)) {
+    try {
+        $MarkerPath = Join-Path $ProjectDir "Saved\.bsk_last_engine_version.json"
+        $MarkerParent = Split-Path -Parent $MarkerPath
+        if (-not (Test-Path -LiteralPath $MarkerParent)) { New-Item -ItemType Directory -Force -Path $MarkerParent | Out-Null }
+        $MarkerObj = [PSCustomObject]@{
+            engineMajorMinor = $EngineVerInfo.MajorMinor
+            engineVersion    = if ($EngineVerInfo.Version) { $EngineVerInfo.Version } else { $EngineVerInfo.MajorMinor }
+            ue5Root          = $UE5Root
+            updatedAt        = (Get-Date).ToUniversalTime().ToString("o")
+        }
+        $MarkerObj | ConvertTo-Json | Out-File -FilePath $MarkerPath -Encoding utf8
+    } catch {}
+}
 
 # 패키징 성공 시: 게임 옵션 런처 동봉 + 선택적 NAS 자동 업로드 + 오래된 패키징 빌드 자동 보관 개수 정리
 if ($BuildMode -eq "FullPackage" -and $ExitCode -eq 0 -and $PackageOutDir -and (Test-Path $PackageOutDir)) {

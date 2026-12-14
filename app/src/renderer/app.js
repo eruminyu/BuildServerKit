@@ -230,6 +230,7 @@
     $('txtRunnerDir').value = cfg.RunnerDir || '';
     $('txtWorkspaceRoot').value = cfg.WorkspaceRoot || '';
     $('txtSharedAssetsDir').value = cfg.SharedAssetsDir || '';
+    if ($('chkAutoCleanCacheUpgrade')) $('chkAutoCleanCacheUpgrade').checked = Boolean(cfg.AutoCleanCacheOnEngineUpgrade);
 
     const ipHint = cfg.TailscaleIP || '<자동감지 IP>';
     $('smbPreviewHint').textContent = `공유폴더 주소: \\\\${ipHint}\\BuildArchive`;
@@ -317,6 +318,7 @@
       RunnerDir: $('txtRunnerDir').value.trim(),
       WorkspaceRoot: $('txtWorkspaceRoot').value.trim(),
       SharedAssetsDir: $('txtSharedAssetsDir').value.trim(),
+      AutoCleanCacheOnEngineUpgrade: $('chkAutoCleanCacheUpgrade') ? $('chkAutoCleanCacheUpgrade').checked : false,
     };
   }
 
@@ -2488,9 +2490,13 @@
 
     const banner = $('wizDiagSummary');
     const s = report.summary;
+    const vscppWarn = (report.checks || []).some((c) => c.id === 'vscpp' && c.status === 'warn');
     if (s.missingRequired > 0) {
       banner.className = 'diag-summary-banner missing';
       banner.innerHTML = `<span>⚠ <strong>필수 요소 ${s.missingRequired}개가 부족합니다.</strong> 아래 항목에서 바로 설치하거나 다운로드한 뒤 <strong>[다시 검사]</strong>를 누르세요. (정상 ${s.passed}/${s.total})</span>`;
+    } else if (vscppWarn) {
+      banner.className = 'diag-summary-banner warn';
+      banner.innerHTML = `<span>⚠ <strong>Visual Studio / MSVC 툴체인 호환성 경고가 있습니다.</strong> 아래 권장 컴포넌트를 Visual Studio Installer에서 설치한 뒤 <strong>[다시 검사]</strong>를 누르세요. (정상 ${s.passed}/${s.total})</span>`;
     } else if (s.warnings > 0) {
       banner.className = 'diag-summary-banner warn';
       banner.innerHTML = `<span>✔ <strong>필수 프로그램이 모두 준비되었습니다!</strong> 권장·초기 설정 ${s.warnings}개는 다음 단계에서 원클릭으로 완료할 수 있습니다.</span>`;
@@ -2510,6 +2516,10 @@
     listEl.innerHTML = (report.checks || [])
       .map((c) => {
         const showActions = c.status === 'missing' || c.status === 'warn';
+        const badgeHtml =
+          c.id === 'vscpp' && c.status === 'warn'
+            ? '<span class="badge badge-amber">⚠ 호환성 경고</span>'
+            : badgeMap[c.status] || badgeMap.optional;
         const autoP4dBtn =
           showActions && c.autoInstallP4D
             ? `<button class="btn btn-sm btn-primary wiz-install-p4d">⬇ P4D 자동 다운로드·설치</button>`
@@ -2534,7 +2544,7 @@
         <div class="diag-card ${escapeHtml(c.status)}">
           <div class="diag-card-main">
             <div class="diag-card-top">
-              ${badgeMap[c.status] || badgeMap.optional}
+              ${badgeHtml}
               <span class="diag-card-name">${escapeHtml(c.name)}</span>
               <span class="diag-card-summary">${escapeHtml(c.summary)}</span>
             </div>

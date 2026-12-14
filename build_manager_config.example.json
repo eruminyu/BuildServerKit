@@ -33,6 +33,7 @@
   "DefaultFrameRateLimit": 0,
   "DefaultVSync": false,
   "GenerateLauncherOnPackage": true,
+  "AutoCleanCacheOnEngineUpgrade": false,
   "EnablePackageRetention": true,
   "MaxRetainedPackages": 10,
   "AutoUploadPackageToNas": false,

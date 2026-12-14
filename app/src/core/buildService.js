@@ -2,6 +2,107 @@ const fs = require('fs');
 const path = require('path');
 const { execCapture, spawnStreamed, killProcessTree } = require('./processRunner');
 const { applyPackageRetention, ensureAssetJunctions, getPackageArchiveSummary } = require('./systemService');
+const { checkProjectEngineCompatibility, readUEEngineVersion } = require('./diagnosticsService');
+
+const ENGINE_CACHE_MARKER_REL = path.join('Saved', '.bsk_last_engine_version.json');
+
+function extractMajorMinorFromText(verStr) {
+  const m = String(verStr || '').trim().match(/^(\d+)\.(\d+)/);
+  return m ? `${m[1]}.${m[2]}` : '';
+}
+
+function detectPreviousEngineMajorMinor(projectDir) {
+  if (!projectDir || !fs.existsSync(projectDir)) return null;
+
+  const markerPath = path.join(projectDir, ENGINE_CACHE_MARKER_REL);
+  if (fs.existsSync(markerPath)) {
+    try {
+      const raw = fs.readFileSync(markerPath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      const mm = extractMajorMinorFromText(parsed.engineMajorMinor || parsed.engineVersion);
+      if (mm) {
+        return {
+          majorMinor: mm,
+          rawVersion: String(parsed.engineVersion || mm),
+          source: 'marker',
+        };
+      }
+    } catch {}
+  }
+
+  // 최초 업그레이드 시 이전 마커가 없을 수 있으므로 UBT가 기록한 ModuleRulesManifest.json의 EngineVersion을 폴백으로 참조
+  const rulesDir = path.join(projectDir, 'Intermediate', 'Build', 'BuildRules');
+  if (fs.existsSync(rulesDir)) {
+    try {
+      const manifests = fs
+        .readdirSync(rulesDir)
+        .filter((f) => /ModuleRulesManifest\.json$/i.test(f));
+      for (const file of manifests) {
+        try {
+          const raw = fs.readFileSync(path.join(rulesDir, file), 'utf8').replace(/^\uFEFF/, '');
+          const parsed = JSON.parse(raw);
+          const mm = extractMajorMinorFromText(parsed.EngineVersion);
+          if (mm) {
+            return {
+              majorMinor: mm,
+              rawVersion: String(parsed.EngineVersion),
+              source: 'manifest',
+            };
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+function inspectEngineUpgradeCache(projectDir, currentMajorMinor) {
+  const prev = detectPreviousEngineMajorMinor(projectDir);
+  const current = extractMajorMinorFromText(currentMajorMinor);
+  const candidateRelDirs = ['Intermediate', path.join('Saved', 'Cooked')];
+  const staleDirs = [];
+  if (projectDir) {
+    for (const rel of candidateRelDirs) {
+      const abs = path.join(projectDir, rel);
+      if (fs.existsSync(abs)) {
+        staleDirs.push({ rel, abs });
+      }
+    }
+  }
+
+  const changed = Boolean(prev && current && prev.majorMinor !== current);
+  return {
+    changed,
+    previousMajorMinor: prev ? prev.majorMinor : '',
+    previousVersion: prev ? prev.rawVersion : '',
+    previousSource: prev ? prev.source : '',
+    currentMajorMinor: current,
+    staleDirs,
+  };
+}
+
+function writeEngineVersionMarker(projectDir, ue5Root, engineInfo) {
+  if (!projectDir || !engineInfo || !engineInfo.majorMinor) return;
+  try {
+    const markerPath = path.join(projectDir, ENGINE_CACHE_MARKER_REL);
+    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+    fs.writeFileSync(
+      markerPath,
+      JSON.stringify(
+        {
+          engineMajorMinor: engineInfo.majorMinor,
+          engineVersion: engineInfo.version || engineInfo.majorMinor,
+          ue5Root: ue5Root ? path.resolve(ue5Root) : '',
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    );
+  } catch {}
+}
 
 const ERROR_REGEX =
   /(error C\d+:|\bfatal error\b|\bError:|Ensure condition failed|Unable to find plugin|Result: Failed|UnrealBuildTool failed|AutomationTool exiting with ExitCode)/i;
@@ -139,11 +240,57 @@ class BuildService {
       throw new Error(`프로젝트 폴더(${cfg.ProjectDir || '미설정'})에서 *.uproject 파일을 찾을 수 없습니다.`);
     }
 
+    const engineInfo = readUEEngineVersion(cfg.UE5Root);
+    const compat = await checkProjectEngineCompatibility({
+      uprojectPath: uproject,
+      ue5Root: cfg.UE5Root,
+      installedEngines: options.installedEngines || null,
+      detectOptions: options.detectOptions || {},
+    });
+    if (!compat.compatible && !options.allowEngineVersionMismatch) {
+      throw new Error(compat.message);
+    }
+
     const projectName = path.basename(uproject, '.uproject');
     const clientCfg = options.clientConfig || cfg.ClientConfig || 'Development';
 
     this.building = true;
     this.stateHub.clearConsole();
+
+    if (!compat.compatible && options.allowEngineVersionMismatch) {
+      this.stateHub.appendLog(`[엔진 버전 불일치 우회 경고] ${compat.message}`, 'warn');
+    }
+
+    // 엔진 Major.Minor 변경 시 QuickVerify(-iterate)의 낡은 Intermediate / Saved\Cooked 캐시 감지
+    const cacheCheck = inspectEngineUpgradeCache(cfg.ProjectDir, engineInfo.majorMinor);
+    const autoCleanCache =
+      options.cleanCacheOnEngineUpgrade !== undefined
+        ? Boolean(options.cleanCacheOnEngineUpgrade)
+        : Boolean(cfg.AutoCleanCacheOnEngineUpgrade);
+    let skipIterateForUpgrade = false;
+    if (mode === 'QuickVerify' && cacheCheck.changed && cacheCheck.staleDirs.length > 0) {
+      const staleLabel = cacheCheck.staleDirs.map((d) => d.rel).join(', ');
+      if (autoCleanCache) {
+        this.stateHub.appendLog(
+          `[엔진 버전 변경 감지: UE ${cacheCheck.previousMajorMinor} -> UE ${cacheCheck.currentMajorMinor}] 낡은 캐시(${staleLabel})를 자동 정리하고 이번 QuickVerify는 비증분(클린 쿠킹)으로 실행합니다.`,
+          'warn'
+        );
+        for (const dir of cacheCheck.staleDirs) {
+          try {
+            fs.rmSync(dir.abs, { recursive: true, force: true });
+            this.stateHub.appendLog(`  - 캐시 삭제 완료: ${dir.abs}`, 'muted');
+          } catch (err) {
+            this.stateHub.appendLog(`  - 캐시 삭제 실패(${dir.rel}): ${err.message}`, 'warn');
+          }
+        }
+        skipIterateForUpgrade = true;
+      } else {
+        this.stateHub.appendLog(
+          `⚠ [엔진 버전 변경 감지: UE ${cacheCheck.previousMajorMinor} -> UE ${cacheCheck.currentMajorMinor}] QuickVerify(-iterate)에 이전 엔진의 낡은 캐시(${staleLabel})가 남아 있습니다. 컴파일/쿠킹 오류가 발생하면 해당 폴더를 삭제하거나 설정의 '엔진 업그레이드 시 캐시 자동 정리(AutoCleanCacheOnEngineUpgrade)' 옵션을 켜고 다시 실행하세요.`,
+          'warn'
+        );
+      }
+    }
 
     if (cfg.VcsMode !== 'PerforceHybrid') {
       await ensureAssetJunctions(cfg);
@@ -165,6 +312,7 @@ class BuildService {
       path.join(logArchiveDir, 'Build_Info.txt'),
       [
         `Project Name  : ${projectName}`,
+        `Engine Version: ${engineInfo.version || engineInfo.majorMinor || 'unknown'}`,
         `VCS Mode      : ${cfg.VcsMode}`,
         `Build ID      : ${buildId}`,
         `Build Mode    : ${mode}`,
@@ -189,7 +337,10 @@ class BuildService {
       '-cook',
     ];
     if (mode === 'QuickVerify') {
-      uatArgs.push('-iterate', '-skipstage', '-utf8output');
+      if (!skipIterateForUpgrade) {
+        uatArgs.push('-iterate');
+      }
+      uatArgs.push('-skipstage', '-utf8output');
     } else {
       pkgOutDir = path.join(archiveRoot, 'Packages', buildId);
       fs.mkdirSync(pkgOutDir, { recursive: true });
@@ -287,6 +438,7 @@ class BuildService {
     let nasUploadStatus = '';
 
     if (exitCode === 0) {
+      writeEngineVersionMarker(cfg.ProjectDir, cfg.UE5Root, engineInfo);
       this.stateHub.appendLog(`✔ === 빌드/패키징 성공! (소요 시간: ${durationStr}) ===`, 'success');
 
       if (mode === 'FullPackage' && pkgOutDir && fs.existsSync(pkgOutDir)) {
@@ -749,4 +901,9 @@ class BuildService {
   }
 }
 
-module.exports = { BuildService };
+module.exports = {
+  BuildService,
+  detectPreviousEngineMajorMinor,
+  inspectEngineUpgradeCache,
+  writeEngineVersionMarker,
+};

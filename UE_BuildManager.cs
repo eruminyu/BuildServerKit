@@ -15,6 +15,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 using Microsoft.CSharp;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("BuildServerKit - Unreal Engine Build & GitHub Actions Manager")]
 [assembly: AssemblyDescription("All-in-One Dedicated Build Server GUI Manager for Unreal Engine 5, GitHub Actions Self-Hosted Runner, and Slack Error Reporting")]
@@ -136,7 +137,7 @@ namespace BuildServerKit
 
         public AppConfig()
         {
-            UE5Root = @"C:\Program Files\Epic Games\UE_5.8";
+            UE5Root = DetectLatestUE5Root();
             WorkspaceRoot = @"C:\BuildSystem\Workspace";
             ProjectDir = "";
             SharedAssetsDir = @"C:\BuildSystem\SharedAssets";
@@ -163,6 +164,234 @@ namespace BuildServerKit
             SlackChannelId = "";
             TailscaleIP = "";
             AutoSendSlack = true;
+        }
+
+        private class DetectedUE5Entry
+        {
+            public string Path;
+            public bool HasVersion;
+            public int Major;
+            public int Minor;
+            public int Patch;
+            public string VersionLabel;
+        }
+
+        private static readonly Regex Ue5DirRegex = new Regex(@"^UE[_-]?5", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex UeVerRegex = new Regex(@"UE[_-]?(\d+)\.(\d+)(?:\.(\d+))?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex NumVerRegex = new Regex(@"(\d+)\.(\d+)(?:\.(\d+))?", RegexOptions.Compiled);
+
+        private static DetectedUE5Entry TryBuildUE5Entry(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return null;
+            string clean = Environment.ExpandEnvironmentVariables(rawPath.Trim().Trim('"'));
+            if (string.IsNullOrWhiteSpace(clean)) return null;
+
+            string norm;
+            try
+            {
+                norm = Path.GetFullPath(clean);
+                if (norm.Length > 3) norm = norm.TrimEnd('\\', '/');
+            }
+            catch { return null; }
+
+            string runUat = Path.Combine(norm, @"Engine\Build\BatchFiles\RunUAT.bat");
+            if (!File.Exists(runUat)) return null;
+
+            bool hasVer = false;
+            int major = -1, minor = -1, patch = 0;
+            string label = Path.GetFileName(norm) ?? "";
+
+            string verFile = Path.Combine(norm, @"Engine\Build\Build.version");
+            if (File.Exists(verFile))
+            {
+                try
+                {
+                    byte[] rawBytes = File.ReadAllBytes(verFile);
+                    string json = EncodingHelper.DecodeSmartBytes(rawBytes, rawBytes.Length);
+                    var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                    if (dict != null && dict.ContainsKey("MajorVersion") && dict.ContainsKey("MinorVersion"))
+                    {
+                        major = Convert.ToInt32(dict["MajorVersion"]);
+                        minor = Convert.ToInt32(dict["MinorVersion"]);
+                        bool hasPatch = dict.ContainsKey("PatchVersion") && dict["PatchVersion"] != null;
+                        patch = hasPatch ? Convert.ToInt32(dict["PatchVersion"]) : 0;
+                        hasVer = true;
+                        label = hasPatch
+                            ? string.Format("{0}.{1}.{2}", major, minor, patch)
+                            : string.Format("{0}.{1}", major, minor);
+                    }
+                }
+                catch { }
+            }
+
+            if (!hasVer)
+            {
+                Match m = UeVerRegex.Match(label);
+                if (!m.Success) m = NumVerRegex.Match(label);
+                if (m.Success)
+                {
+                    major = int.Parse(m.Groups[1].Value);
+                    minor = int.Parse(m.Groups[2].Value);
+                    bool hasPatch = m.Groups[3].Success && !string.IsNullOrEmpty(m.Groups[3].Value);
+                    patch = hasPatch ? int.Parse(m.Groups[3].Value) : 0;
+                    hasVer = true;
+                    label = hasPatch
+                        ? string.Format("{0}.{1}.{2}", major, minor, patch)
+                        : string.Format("{0}.{1}", major, minor);
+                }
+            }
+
+            if (hasVer && major < 5) return null;
+
+            return new DetectedUE5Entry
+            {
+                Path = norm,
+                HasVersion = hasVer,
+                Major = major,
+                Minor = minor,
+                Patch = patch,
+                VersionLabel = label
+            };
+        }
+
+        private static void ScanUE5Children(string parentDir, bool includeNested, bool checkSelf, Dictionary<string, DetectedUE5Entry> found)
+        {
+            if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir)) return;
+            Action<string> tryAdd = (p) =>
+            {
+                DetectedUE5Entry entry = TryBuildUE5Entry(p);
+                if (entry != null && !found.ContainsKey(entry.Path))
+                    found[entry.Path] = entry;
+            };
+
+            if (checkSelf) tryAdd(parentDir);
+
+            string[] dirs;
+            try { dirs = Directory.GetDirectories(parentDir); }
+            catch { return; }
+
+            foreach (string dir in dirs)
+            {
+                string name = Path.GetFileName(dir);
+                if (string.IsNullOrEmpty(name) || !Ue5DirRegex.IsMatch(name)) continue;
+                tryAdd(dir);
+                if (includeNested)
+                {
+                    try
+                    {
+                        foreach (string sub in Directory.GetDirectories(dir))
+                        {
+                            string subName = Path.GetFileName(sub);
+                            if (!string.IsNullOrEmpty(subName) && Ue5DirRegex.IsMatch(subName))
+                                tryAdd(sub);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        public static string DetectLatestUE5Root()
+        {
+            var found = new Dictionary<string, DetectedUE5Entry>(StringComparer.OrdinalIgnoreCase);
+            Action<string> tryAdd = (p) =>
+            {
+                DetectedUE5Entry entry = TryBuildUE5Entry(p);
+                if (entry != null && !found.ContainsKey(entry.Path))
+                    found[entry.Path] = entry;
+            };
+
+            // 1) HKCU\SOFTWARE\Epic Games\Unreal Engine\Builds
+            try
+            {
+                using (RegistryKey hkcu = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Epic Games\Unreal Engine\Builds"))
+                {
+                    if (hkcu != null)
+                    {
+                        foreach (string valName in hkcu.GetValueNames())
+                        {
+                            RegistryValueKind kind = hkcu.GetValueKind(valName);
+                            if (kind == RegistryValueKind.String || kind == RegistryValueKind.ExpandString)
+                                tryAdd(Convert.ToString(hkcu.GetValue(valName, "")));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2) HKLM\SOFTWARE\EpicGames\Unreal Engine (InstalledDirectory)
+            try
+            {
+                using (RegistryKey hklm = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\EpicGames\Unreal Engine"))
+                {
+                    if (hklm != null)
+                    {
+                        foreach (string subName in hklm.GetSubKeyNames())
+                        {
+                            using (RegistryKey sub = hklm.OpenSubKey(subName))
+                            {
+                                if (sub != null)
+                                    tryAdd(Convert.ToString(sub.GetValue("InstalledDirectory", "")));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 3) C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat
+            try
+            {
+                string datPath = @"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat";
+                if (File.Exists(datPath))
+                {
+                    byte[] rawBytes = File.ReadAllBytes(datPath);
+                    string json = EncodingHelper.DecodeSmartBytes(rawBytes, rawBytes.Length);
+                    var obj = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                    if (obj != null && obj.ContainsKey("InstallationList"))
+                    {
+                        var list = obj["InstallationList"] as System.Collections.IEnumerable;
+                        if (list != null)
+                        {
+                            foreach (object itemObj in list)
+                            {
+                                var item = itemObj as Dictionary<string, object>;
+                                if (item == null) continue;
+                                string appName = item.ContainsKey("AppName") ? Convert.ToString(item["AppName"]) : "";
+                                string loc = item.ContainsKey("InstallLocation") ? Convert.ToString(item["InstallLocation"]) : "";
+                                if (Ue5DirRegex.IsMatch(appName) && !string.IsNullOrWhiteSpace(loc))
+                                    tryAdd(loc);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 4) 폴더 스캔: C:~F: 공용 폴더 + 드라이브 직하 UE_5*(1단계 중첩 포함) + %USERPROFILE%\Epic Games
+            string[] drives = new[] { @"C:\", @"D:\", @"E:\", @"F:\" };
+            foreach (string drive in drives)
+            {
+                ScanUE5Children(Path.Combine(drive, @"Program Files\Epic Games"), false, false, found);
+                ScanUE5Children(Path.Combine(drive, "Epic Games"), false, false, found);
+                ScanUE5Children(Path.Combine(drive, "UnrealEngine"), false, true, found);
+                ScanUE5Children(drive, true, false, found);
+            }
+
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile))
+                ScanUE5Children(Path.Combine(userProfile, "Epic Games"), true, false, found);
+
+            DetectedUE5Entry latest = found.Values
+                .OrderByDescending(e => e.HasVersion ? 1 : 0)
+                .ThenByDescending(e => e.Major)
+                .ThenByDescending(e => e.Minor)
+                .ThenByDescending(e => e.Patch)
+                .ThenByDescending(e => e.VersionLabel, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(e => e.Path, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+
+            return latest != null ? latest.Path : "";
         }
     }
 
@@ -713,6 +942,8 @@ namespace BuildServerKit
                     byte[] raw = File.ReadAllBytes(configPath);
                     string json = EncodingHelper.DecodeSmartBytes(raw, raw.Length);
                     config = new JavaScriptSerializer().Deserialize<AppConfig>(json) ?? new AppConfig();
+                    if (string.IsNullOrWhiteSpace(config.UE5Root))
+                        config.UE5Root = AppConfig.DetectLatestUE5Root();
                     if (string.IsNullOrWhiteSpace(config.ClientConfig))
                         config.ClientConfig = "Development";
                     if (string.IsNullOrWhiteSpace(config.DefaultQualityPreset))
